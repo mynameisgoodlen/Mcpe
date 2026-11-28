@@ -1,0 +1,678 @@
+name: Build MotionBlur (armeabi-v7a)
+
+# Single-file workflow: all source files are embedded below and written out
+# at build time. Just add this ONE file as .github/workflows/build-motionblur.yml
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: "Target ABI"
+        type: choice
+        default: armeabi-v7a
+        options:
+          - armeabi-v7a
+          - arm64-v8a
+      android_platform:
+        description: "Android API level to build against"
+        default: "24"
+      preloader_ref:
+        description: "preloader-android commit/branch/tag used for SDK headers"
+        default: "cc08b40a31471d3e2dedb267f5f17b28da2b0604"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ABI: ${{ inputs.abi }}
+      API: ${{ inputs.android_platform }}
+      PRELOADER_REF: ${{ inputs.preloader_ref }}
+    steps:
+      - name: Write project files
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          cat > src/motion_blur.cpp <<'__MB_EOF__'
+          // Motion Blur for LeviLauncher (armeabi-v7a build; also compiles for arm64-v8a).
+          //
+          // Original code. It reproduces the *behaviour* of the arm64 "libMotionBlur.so"
+          // (frame-history blend applied right before eglSwapBuffers, with an ON/OFF
+          // switch and a "Blur Strength" slider) but is NOT a translation of that binary.
+          //
+          // How it works
+          //   * Hooks eglSwapBuffers (through the Gloss API exported by libpreloader.so).
+          //   * Keeps one RGB "history" texture the size of the screen.
+          //   * Every frame: draws the history texture over the finished frame with
+          //     alpha = strength  (=> out = history*a + current*(1-a)), then copies the
+          //     blended result back into the history texture.  One fullscreen quad and
+          //     one copy per frame, no extra framebuffer objects.
+          //   * The slider/toggle live in LeviLauncher's own Mod Menu (pl::modmenu API),
+          //     so no ImGui and no touch-input hooks are needed.
+
+          #include <EGL/egl.h>
+          #include <GLES3/gl3.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <jni.h>
+
+          #include <algorithm>
+          #include <atomic>
+          #include <cstddef>
+          #include <cstdint>
+          #include <cstdlib>
+          #include <cstring>
+          #include <string>
+          #include <string_view>
+
+          #include <pl/ModMenu.hpp>
+
+          // ---------------------------------------------------------------------------
+          // Gloss hooking API (exported by LeviLauncher's libpreloader.so).
+          // Only C types are involved, so these declarations are ABI-identical on
+          // armeabi-v7a and arm64-v8a.
+          // ---------------------------------------------------------------------------
+          extern "C" {
+          typedef void *GHandle;
+          typedef void *GHook;
+          void GlossInit(bool is_init_linker);
+          GHandle GlossOpen(const char *lib_name);
+          uintptr_t GlossSymbol(GHandle handle, const char *symbol, size_t *sym_size);
+          GHook GlossHook(void *sym_addr, void *new_func, void **old_func);
+          }
+
+          #define LOG_TAG "MotionBlur"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+          #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+          #define MB_EXPORT extern "C" __attribute__((visibility("default")))
+
+          namespace {
+
+          constexpr const char *kModuleId = "motion_blur";
+          constexpr int kDefaultStrength = 50; // slider value, 0..kMaxStrength
+          constexpr int kMaxStrength = 95;     // 95 % history is already very smeary
+
+          // ------------------------------- settings ----------------------------------
+          std::atomic<bool> g_modEnabled{false};   // set by PLMod_Enable / PLMod_Disable
+          std::atomic<bool> g_moduleOn{true};      // the ON/OFF switch in the Mod Menu
+          std::atomic<int> g_strength{kDefaultStrength};
+          bool g_menuRegistered = false;
+
+          // -------------------------------- hooking ----------------------------------
+          using EglSwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
+          EglSwapFn g_origSwap = nullptr;
+          GHook g_swapHook = nullptr;
+
+          // ---------------------------- GL resources ---------------------------------
+          struct GlState {
+            EGLContext ctx = EGL_NO_CONTEXT;
+            GLuint program = 0;
+            GLuint vao = 0;
+            GLuint vbo = 0;
+            GLuint tex = 0;
+            GLint locTex = -1;
+            GLint locAlpha = -1;
+            int width = 0;
+            int height = 0;
+            bool historyValid = false;
+            bool failed = false;     // unsupported device/context -> stop trying
+            int checkFrames = 0;     // frames left in which we verify glGetError()
+          };
+          GlState g;
+
+          const char *kVertexShader =
+              "attribute vec2 aPos;\n"
+              "varying vec2 vUV;\n"
+              "void main() {\n"
+              "  vUV = aPos * 0.5 + 0.5;\n"
+              "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
+              "}\n";
+
+          const char *kFragmentShader =
+              "precision mediump float;\n"
+              "varying vec2 vUV;\n"
+              "uniform sampler2D uTex;\n"
+              "uniform float uAlpha;\n"
+              "void main() {\n"
+              "  gl_FragColor = vec4(texture2D(uTex, vUV).rgb, uAlpha);\n"
+              "}\n";
+
+          GLuint compileShader(GLenum type, const char *src) {
+            GLuint s = glCreateShader(type);
+            if (!s) return 0;
+            glShaderSource(s, 1, &src, nullptr);
+            glCompileShader(s);
+            GLint ok = 0;
+            glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+            if (!ok) {
+              char log[512] = {};
+              glGetShaderInfoLog(s, sizeof(log) - 1, nullptr, log);
+              LOGE("shader compile failed: %s", log);
+              glDeleteShader(s);
+              return 0;
+            }
+            return s;
+          }
+
+          bool buildProgram() {
+            GLuint vs = compileShader(GL_VERTEX_SHADER, kVertexShader);
+            GLuint fs = compileShader(GL_FRAGMENT_SHADER, kFragmentShader);
+            if (!vs || !fs) {
+              if (vs) glDeleteShader(vs);
+              if (fs) glDeleteShader(fs);
+              return false;
+            }
+            GLuint p = glCreateProgram();
+            glAttachShader(p, vs);
+            glAttachShader(p, fs);
+            glBindAttribLocation(p, 0, "aPos");
+            glLinkProgram(p);
+            glDetachShader(p, vs);
+            glDetachShader(p, fs);
+            glDeleteShader(vs);
+            glDeleteShader(fs);
+
+            GLint ok = 0;
+            glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (!ok) {
+              char log[512] = {};
+              glGetProgramInfoLog(p, sizeof(log) - 1, nullptr, log);
+              LOGE("program link failed: %s", log);
+              glDeleteProgram(p);
+              return false;
+            }
+            g.program = p;
+            g.locTex = glGetUniformLocation(p, "uTex");
+            g.locAlpha = glGetUniformLocation(p, "uAlpha");
+            return true;
+          }
+
+          // Forget every GL object (they belonged to a context that no longer exists).
+          void forgetResources() {
+            g.program = g.vao = g.vbo = g.tex = 0;
+            g.locTex = g.locAlpha = -1;
+            g.width = g.height = 0;
+            g.historyValid = false;
+          }
+
+          // Must run with our state-save already done: it touches VAO / array buffer.
+          bool createResources() {
+            if (!buildProgram()) return false;
+
+            static const GLfloat kQuad[8] = {-1.f, -1.f, 1.f, -1.f, -1.f, 1.f, 1.f, 1.f};
+            glGenVertexArrays(1, &g.vao);
+            glBindVertexArray(g.vao);
+            glGenBuffers(1, &g.vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+
+            glGenTextures(1, &g.tex);
+            return g.vao && g.vbo && g.tex;
+          }
+
+          void allocateHistory(int w, int h) {
+            glBindTexture(GL_TEXTURE_2D, g.tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE,
+                         nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            g.width = w;
+            g.height = h;
+            g.historyValid = false;
+            g.checkFrames = 8;
+          }
+
+          // ------------------------- GL state save / restore -------------------------
+          // Minecraft's renderer caches GL state and never re-reads it, so everything we
+          // touch has to be put back exactly.
+          struct SavedState {
+            GLint program, vao, arrayBuf, activeTex, tex0, sampler0, drawFbo, readFbo;
+            GLint viewport[4];
+            GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA;
+            GLboolean colorMask[4];
+            GLboolean blend, depth, stencil, cull, scissor, discard, alphaToCov;
+          };
+
+          void saveState(SavedState &s) {
+            glGetIntegerv(GL_CURRENT_PROGRAM, &s.program);
+            glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &s.vao);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &s.arrayBuf);
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &s.activeTex);
+            glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &s.drawFbo);
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &s.readFbo);
+            glGetIntegerv(GL_VIEWPORT, s.viewport);
+            glGetIntegerv(GL_BLEND_SRC_RGB, &s.blendSrcRgb);
+            glGetIntegerv(GL_BLEND_DST_RGB, &s.blendDstRgb);
+            glGetIntegerv(GL_BLEND_SRC_ALPHA, &s.blendSrcA);
+            glGetIntegerv(GL_BLEND_DST_ALPHA, &s.blendDstA);
+            glGetIntegerv(GL_BLEND_EQUATION_RGB, &s.blendEqRgb);
+            glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &s.blendEqA);
+            glGetBooleanv(GL_COLOR_WRITEMASK, s.colorMask);
+            s.blend = glIsEnabled(GL_BLEND);
+            s.depth = glIsEnabled(GL_DEPTH_TEST);
+            s.stencil = glIsEnabled(GL_STENCIL_TEST);
+            s.cull = glIsEnabled(GL_CULL_FACE);
+            s.scissor = glIsEnabled(GL_SCISSOR_TEST);
+            s.discard = glIsEnabled(GL_RASTERIZER_DISCARD);
+            s.alphaToCov = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+
+            glActiveTexture(GL_TEXTURE0);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &s.tex0);
+            glGetIntegerv(GL_SAMPLER_BINDING, &s.sampler0);
+            glActiveTexture(static_cast<GLenum>(s.activeTex));
+          }
+
+          void setCap(GLenum cap, GLboolean on) {
+            if (on) glEnable(cap); else glDisable(cap);
+          }
+
+          void restoreState(const SavedState &s) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(s.tex0));
+            glBindSampler(0, static_cast<GLuint>(s.sampler0));
+            glActiveTexture(static_cast<GLenum>(s.activeTex));
+
+            glBindVertexArray(static_cast<GLuint>(s.vao));
+            glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(s.arrayBuf));
+            glUseProgram(static_cast<GLuint>(s.program));
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(s.drawFbo));
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(s.readFbo));
+            glViewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+            glBlendEquationSeparate(static_cast<GLenum>(s.blendEqRgb),
+                                    static_cast<GLenum>(s.blendEqA));
+            glBlendFuncSeparate(static_cast<GLenum>(s.blendSrcRgb),
+                                static_cast<GLenum>(s.blendDstRgb),
+                                static_cast<GLenum>(s.blendSrcA),
+                                static_cast<GLenum>(s.blendDstA));
+            glColorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+            setCap(GL_BLEND, s.blend);
+            setCap(GL_DEPTH_TEST, s.depth);
+            setCap(GL_STENCIL_TEST, s.stencil);
+            setCap(GL_CULL_FACE, s.cull);
+            setCap(GL_SCISSOR_TEST, s.scissor);
+            setCap(GL_RASTERIZER_DISCARD, s.discard);
+            setCap(GL_SAMPLE_ALPHA_TO_COVERAGE, s.alphaToCov);
+          }
+
+          // ------------------------------ per-frame work -----------------------------
+          void processFrame(EGLDisplay dpy, EGLSurface surf) {
+            if (g.failed) return;
+
+            const EGLContext ctx = eglGetCurrentContext();
+            if (ctx == EGL_NO_CONTEXT) return;
+
+            EGLint sw = 0, sh = 0;
+            if (!eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) ||
+                !eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh) || sw <= 0 || sh <= 0)
+              return;
+
+            // Cheap one-time capability check for each new context.
+            const bool newContext = (ctx != g.ctx);
+            if (newContext) {
+              forgetResources();
+              g.ctx = ctx;
+              const char *ver = reinterpret_cast<const char *>(glGetString(GL_VERSION));
+              if (!ver || std::strstr(ver, "OpenGL ES 3") == nullptr) {
+                LOGW("GLES 3.x context required (got '%s'); motion blur disabled",
+                     ver ? ver : "null");
+                g.failed = true;
+                return;
+              }
+            }
+
+            const float alpha = std::clamp(
+                static_cast<float>(g_strength.load(std::memory_order_relaxed)) / 100.0f,
+                0.0f, kMaxStrength / 100.0f);
+
+            SavedState saved;
+            saveState(saved);
+
+            if (newContext) {
+              // Drain stale errors so our own error check below is meaningful.
+              while (glGetError() != GL_NO_ERROR) {
+              }
+              glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              GLint sampleBuffers = 0;
+              glGetIntegerv(GL_SAMPLE_BUFFERS, &sampleBuffers);
+              if (sampleBuffers > 0) {
+                LOGW("multisampled default framebuffer; motion blur disabled");
+                g.failed = true;
+                restoreState(saved);
+                return;
+              }
+              if (!createResources()) {
+                LOGE("could not create GL resources; motion blur disabled");
+                g.failed = true;
+                restoreState(saved);
+                return;
+              }
+            }
+
+            // Our own work happens on unit 0 with the default framebuffer.
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindSampler(0, 0);
+            glBindTexture(GL_TEXTURE_2D, g.tex);
+
+            if (sw != g.width || sh != g.height) allocateHistory(sw, sh);
+
+            if (g.historyValid && alpha > 0.0f) {
+              glViewport(0, 0, sw, sh);
+              glDisable(GL_SCISSOR_TEST);
+              glDisable(GL_DEPTH_TEST);
+              glDisable(GL_STENCIL_TEST);
+              glDisable(GL_CULL_FACE);
+              glDisable(GL_RASTERIZER_DISCARD);
+              glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+              // result = history * alpha + current * (1 - alpha)
+              glEnable(GL_BLEND);
+              glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+              glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+
+              glUseProgram(g.program);
+              glUniform1i(g.locTex, 0);
+              glUniform1f(g.locAlpha, alpha);
+              glBindVertexArray(g.vao);
+              glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            }
+
+            // The blended frame becomes the new history (exponential accumulation).
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, sw, sh);
+            g.historyValid = true;
+
+            if (g.checkFrames > 0) {
+              --g.checkFrames;
+              const GLenum err = glGetError();
+              if (err != GL_NO_ERROR) {
+                LOGE("GL error 0x%x while blurring; motion blur disabled", err);
+                g.failed = true;
+              }
+            }
+
+            restoreState(saved);
+          }
+
+          std::atomic<bool> g_inHook{false};
+
+          EGLBoolean hookedSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+            if (!g_inHook.exchange(true)) {
+              if (g_modEnabled.load(std::memory_order_relaxed) &&
+                  g_moduleOn.load(std::memory_order_relaxed) &&
+                  g_strength.load(std::memory_order_relaxed) > 0) {
+                processFrame(dpy, surf);
+              } else {
+                g.historyValid = false; // no stale trails when switched back on
+              }
+              g_inHook.store(false);
+            }
+            return g_origSwap ? g_origSwap(dpy, surf) : EGL_FALSE;
+          }
+
+          bool installHook() {
+            if (g_swapHook) return true;
+
+            GlossInit(true);
+
+            uintptr_t addr = 0;
+            size_t size = 0;
+            if (GHandle egl = GlossOpen("libEGL.so")) {
+              addr = GlossSymbol(egl, "eglSwapBuffers", &size);
+            }
+            if (!addr) {
+              if (void *h = dlopen("libEGL.so", RTLD_NOW)) {
+                addr = reinterpret_cast<uintptr_t>(dlsym(h, "eglSwapBuffers"));
+              }
+            }
+            if (!addr) {
+              LOGE("could not resolve eglSwapBuffers");
+              return false;
+            }
+
+            g_swapHook = GlossHook(reinterpret_cast<void *>(addr),
+                                   reinterpret_cast<void *>(&hookedSwapBuffers),
+                                   reinterpret_cast<void **>(&g_origSwap));
+            if (!g_swapHook) {
+              LOGE("GlossHook(eglSwapBuffers) failed");
+              return false;
+            }
+            LOGI("eglSwapBuffers hooked");
+            return true;
+          }
+
+          // ------------------------------- Mod Menu ----------------------------------
+          void onToggle(std::string_view moduleId, bool enabled) {
+            if (moduleId == kModuleId) g_moduleOn.store(enabled);
+          }
+
+          void onConfigChanged(std::string_view moduleId, std::string_view key,
+                               std::string_view value) {
+            if (moduleId != kModuleId || key != "strength") return;
+            const std::string text(value);
+            const int v = std::atoi(text.c_str());
+            g_strength.store(std::clamp(v, 0, kMaxStrength));
+          }
+
+          void registerMenu() {
+            if (g_menuRegistered) return;
+            const bool ok =
+                pl::modmenu::ModuleBuilder(kModuleId, "Motion Blur")
+                    .description("Smooth frame-blend motion blur. Higher strength = "
+                                 "longer trails. Costs a little FPS.")
+                    .defaultEnabled(true)
+                    .onToggle(onToggle)
+                    .config("strength", "Blur Strength",
+                            pl::modmenu::ConfigType::SliderInt,
+                            std::to_string(kDefaultStrength), "0",
+                            std::to_string(kMaxStrength))
+                    .onConfigChanged(onConfigChanged)
+                    .registerModule();
+            if (ok) {
+              g_menuRegistered = true;
+            } else {
+              LOGW("Mod Menu registration failed; running with defaults (strength %d)",
+                   kDefaultStrength);
+            }
+          }
+
+          void unregisterMenu() {
+            if (!g_menuRegistered) return;
+            pl::modmenu::unregisterModule(kModuleId);
+            g_menuRegistered = false;
+          }
+
+          } // namespace
+
+          // ---------------------------------------------------------------------------
+          // LeviLauncher C lifecycle entry points (see PLMod_* in the preloader).
+          // The library is never dlclose()d by the preloader, so the hook stays installed
+          // for the life of the process and is simply switched off on disable.
+          // ---------------------------------------------------------------------------
+          MB_EXPORT bool PLMod_Load(JavaVM * /*vm*/, const void * /*modInfo*/) {
+            LOGI("loaded (%s)", sizeof(void *) == 4 ? "32-bit" : "64-bit");
+            return true;
+          }
+
+          MB_EXPORT bool PLMod_Enable() {
+            if (!installHook()) return false;
+            registerMenu();
+            g_modEnabled.store(true);
+            LOGI("enabled");
+            return true;
+          }
+
+          MB_EXPORT bool PLMod_Disable() {
+            g_modEnabled.store(false);
+            unregisterMenu();
+            LOGI("disabled");
+            return true;
+          }
+
+          MB_EXPORT bool PLMod_Unload() {
+            g_modEnabled.store(false);
+            unregisterMenu();
+            return true;
+          }
+          __MB_EOF__
+          cat > src/preloader_stub.cpp <<'__MB_EOF__'
+          // Link-time stand-in for LeviLauncher's real libpreloader.so.
+          //
+          // It is compiled into a library whose SONAME is "libpreloader.so" so that
+          // libMotionBlur.so gets a DT_NEEDED entry for it - exactly like the original
+          // arm64 mod.  At run time the launcher has already loaded the REAL
+          // libpreloader.so, and the dynamic linker binds our imports to it.
+          // This stub is NEVER shipped or loaded on the phone.
+
+          #include <cstddef>
+          #include <cstdint>
+
+          #include <pl/ModMenu.hpp>
+
+          #define STUB_API extern "C" __attribute__((visibility("default")))
+
+          STUB_API void GlossInit(bool) {}
+          STUB_API void *GlossOpen(const char *) { return nullptr; }
+          STUB_API uintptr_t GlossSymbol(void *, const char *, size_t *) { return 0; }
+          STUB_API void *GlossHook(void *, void *, void **) { return nullptr; }
+
+          // Same signatures as the SDK header, so the mangled names match the real ones.
+          namespace pl::modmenu {
+          bool registerModule(const ModuleInfo &) { return false; }
+          void unregisterModule(std::string_view) {}
+          } // namespace pl::modmenu
+          __MB_EOF__
+          cat > CMakeLists.txt <<'__MB_EOF__'
+          cmake_minimum_required(VERSION 3.22)
+          project(MotionBlurMod LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_SKIP_RPATH ON)            # never leave CI build paths in the .so
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          # Checkout of https://github.com/LiteLDev/preloader-android (headers only).
+          set(PRELOADER_ANDROID_ROOT "" CACHE PATH "Path to a preloader-android checkout")
+          if(NOT EXISTS "${PRELOADER_ANDROID_ROOT}/include/pl/ModMenu.hpp")
+            message(FATAL_ERROR "Set -DPRELOADER_ANDROID_ROOT=<preloader-android checkout>. "
+                                "Missing: ${PRELOADER_ANDROID_ROOT}/include/pl/ModMenu.hpp")
+          endif()
+
+          set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out")
+
+          # --- link-time stub of libpreloader.so (not shipped) -------------------------
+          add_library(preloader_stub SHARED src/preloader_stub.cpp)
+          set_target_properties(preloader_stub PROPERTIES
+            OUTPUT_NAME preloader
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/stub")
+          target_include_directories(preloader_stub PRIVATE "${PRELOADER_ANDROID_ROOT}/include")
+          target_compile_options(preloader_stub PRIVATE -fvisibility=hidden)
+          target_link_options(preloader_stub PRIVATE -Wl,-soname,libpreloader.so)
+
+          # --- the mod ------------------------------------------------------------------
+          add_library(MotionBlur SHARED src/motion_blur.cpp)
+          target_include_directories(MotionBlur PRIVATE "${PRELOADER_ANDROID_ROOT}/include")
+          target_compile_options(MotionBlur PRIVATE -Wall -Wextra -fvisibility=hidden
+                                                    -fvisibility-inlines-hidden)
+          target_link_options(MotionBlur PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL)
+          target_link_libraries(MotionBlur PRIVATE preloader_stub EGL GLESv3 log dl)
+          __MB_EOF__
+          cat > manifest.json <<'__MB_EOF__'
+          {
+            "type": "preload-native",
+            "name": "Motion Blur",
+            "author": "Community ARMv7 build",
+            "version": "1.0.0",
+            "entry": "libMotionBlur.so",
+            "minecraft_versions": []
+          }
+          __MB_EOF__
+
+      - name: Fetch preloader-android SDK headers
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/preloader-android
+          cd third_party/preloader-android
+          git init -q
+          git remote add origin https://github.com/LiteLDev/preloader-android.git
+          git fetch --depth 1 origin "$PRELOADER_REF"
+          git checkout -q --detach FETCH_HEAD
+          test -f include/pl/ModMenu.hpp
+          git log -1 --format='preloader-android %H (%cd)'
+
+      - name: Locate Android NDK
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -f "$NDK/build/cmake/android.toolchain.cmake" ]; then
+            NDK="$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/ndk/* 2>/dev/null | sort -V | tail -1)"
+          fi
+          test -f "$NDK/build/cmake/android.toolchain.cmake" || { echo "::error::Android NDK not found on this runner"; exit 1; }
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "TOOLS=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+          grep Pkg.Revision "$NDK/source.properties"
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="$ABI" \
+            -DANDROID_PLATFORM="android-$API" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPRELOADER_ANDROID_ROOT="$PWD/third_party/preloader-android"
+
+      - name: Build
+        run: cmake --build build --target MotionBlur -j"$(nproc)"
+
+      - name: Verify the .so
+        run: |
+          set -euo pipefail
+          SO=build/out/libMotionBlur.so
+          test -f "$SO"
+          "$TOOLS/llvm-readelf" -h "$SO" | grep -E "Class|Machine"
+          if [ "$ABI" = "armeabi-v7a" ]; then
+            "$TOOLS/llvm-readelf" -h "$SO" | grep -q "ELF32" || { echo "::error::not a 32-bit ELF"; exit 1; }
+            "$TOOLS/llvm-readelf" -h "$SO" | grep -q "ARM"   || { echo "::error::not an ARM ELF"; exit 1; }
+          fi
+          echo "--- NEEDED ---"
+          "$TOOLS/llvm-readelf" -d "$SO" | grep NEEDED
+          "$TOOLS/llvm-readelf" -d "$SO" | grep -q "libpreloader.so" || { echo "::error::missing NEEDED libpreloader.so"; exit 1; }
+          for sym in PLMod_Load PLMod_Enable PLMod_Disable PLMod_Unload; do
+            "$TOOLS/llvm-nm" -D --defined-only "$SO" | grep -q " $sym\$" || { echo "::error::missing export $sym"; exit 1; }
+            echo "ok $sym"
+          done
+          echo "--- imports from the preloader ---"
+          "$TOOLS/llvm-nm" -D --undefined-only "$SO" | awk '{print $2}' | grep -E '^(Gloss|_ZN2pl)' | sort -u
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pack debug
+          cp build/out/libMotionBlur.so debug/libMotionBlur.unstripped.so
+          cp build/out/libMotionBlur.so dist/libMotionBlur.so
+          "$TOOLS/llvm-strip" --strip-unneeded dist/libMotionBlur.so
+          cp dist/libMotionBlur.so dist/pack/
+          cp manifest.json dist/pack/
+          (cd dist/pack && zip -9 -q "../MotionBlur-$ABI.zip" manifest.json libMotionBlur.so)
+          rm -rf dist/pack
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MotionBlur-${{ inputs.abi }}
+          path: dist/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MotionBlur-${{ inputs.abi }}-unstripped
+          path: debug/*
+          if-no-files-found: warn
