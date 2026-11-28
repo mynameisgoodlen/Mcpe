@@ -433,7 +433,6 @@ jobs:
               const float tipHalfD = halfD * 0.36f;
 
               Vec3Raw vertices[8] = {
-                  // Four bottom corners
                   {centerX - widthX * halfW - depthX * halfD,
                    baseY + 0.003f,
                    centerZ - widthZ * halfW - depthZ * halfD},
@@ -450,7 +449,6 @@ jobs:
                    baseY + 0.003f,
                    centerZ - widthZ * halfW + depthZ * halfD},
 
-                  // Four tapered top corners
                   {centerX + leanX - widthX * tipHalfW - depthX * tipHalfD,
                    baseY + bladeHeight,
                    centerZ + leanZ - widthZ * tipHalfW - depthZ * tipHalfD},
@@ -467,24 +465,6 @@ jobs:
                    baseY + bladeHeight,
                    centerZ + leanZ - widthZ * tipHalfW + depthZ * tipHalfD},
               };
-                  {centerX - widthX * halfW + depthX * halfD, baseY + 0.003f,
-                   centerZ - widthZ * halfW + depthZ * halfD},
-                  {centerX + leanX - widthX * tipHalfW - depthX * tipHalfD,
-                   baseY + bladeHeight, centerZ + leanZ - widthZ * tipHalfW - depthZ * tipHalfD},
-                  {centerX + leanX + widthX * tipHalfW - depthX * tipHalfD,
-                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW - depthZ * tipHalfD},
-                  {centerX + leanX + widthX * tipHalfW + depthX * tipHalfD,
-                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW + depthZ * tipHalfD},
-                  {centerX + leanX - widthX * tipHalfW + depthX * tipHalfD,
-                   baseY + bladeHeight, centerZ + leanZ - widthZ * tipHalfW - depthZ * tipHalfD},
-                  {centerX + leanX + widthX * tipHalfW - depthX * tipHalfD,
-                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW - depthZ * tipHalfD},
-                  {centerX + leanX + widthX * tipHalfW + depthX * tipHalfD,
-                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW + depthZ * tipHalfD},
-                  {centerX + leanX - widthX * tipHalfW + depthX * tipHalfD,
-                   baseY + bladeHeight, centerZ + leanZ - widthZ * tipHalfW + depthZ * tipHalfD},
-              };
-
               auto* countPtr = reinterpret_cast<std::uint32_t*>(
                   static_cast<std::uint8_t*>(tessellator) + kTessellatorVertexCountOffset);
               const std::uint32_t baseIndex = *countPtr;
