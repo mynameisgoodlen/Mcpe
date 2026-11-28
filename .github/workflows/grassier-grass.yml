@@ -353,7 +353,9 @@ jobs:
                       maxU = std::max(maxU, p.u);
                       minV = std::min(minV, p.v);
                       maxV = std::max(maxV, p.v);
-                      sumY += p.y;                  const float spanX = maxX - minX;
+                      sumY += p.y;
+}
+                  const float spanX = maxX - minX;
                   const float spanZ = maxZ - minZ;
                   const float score = std::fabs(spanX - 1.0f) + std::fabs(spanZ - 1.0f);
                   std::uint32_t cornerMask = 0;
