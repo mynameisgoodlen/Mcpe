@@ -83,6 +83,9 @@ jobs:
           target_include_directories(preloader PRIVATE "${PRELOADER_SDK_DIR}/include")
           target_link_libraries(preloader PRIVATE fmt::fmt-header-only)
           set_target_properties(preloader PROPERTIES OUTPUT_NAME "preloader")
+          # The stub must export ONLY the preloader symbols. Otherwise the linker binds the mod's libc++ symbols to the stub's
+          # copy (a dynamic import) instead of the mod's own static libc++, and the game's older libc++ cannot satisfy them.
+          target_link_options(preloader PRIVATE "-Wl,--exclude-libs,ALL")
 
           # --- the mod -----------------------------------------------------------------
           add_library(${MOD_LIBRARY_NAME} SHARED
