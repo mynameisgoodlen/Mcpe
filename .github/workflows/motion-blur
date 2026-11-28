@@ -1,0 +1,221 @@
+name: Build Motion Blur (ARMv7)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ARMv7 Motion Blur mod
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Prepare workspace
+        uses: actions/checkout@v4
+
+      - name: Install Android NDK r26b
+        uses: android-actions/setup-android@v3
+        with:
+          ndk-version: 26.1.10909125
+
+      - name: Install CMake, Ninja and Android platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zip binutils
+          sdkmanager "platforms;android-24" "cmake;3.22.1"
+
+      - name: Generate the complete native project from this workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/motionblur-payload" "$GITHUB_WORKSPACE/motionblur-src"
+          cat > "$RUNNER_TEMP/motionblur-source.tar.gz.b64" <<'MOTIONBLUR_SOURCE_BASE64'
+          H4sIAAAAAAAAA+w8a3PaSLbzmV/R8exkxCzGQJxkNk5mC4NsqwaDB3Ayc6dSKiE1oLWQWEk49vX6
+          /vZ7+iV1tyTAnpupurWrSgzqPn36cd6nu2keffPVnxY8b1+/pp/w6J/0e/v1q1bn+A38IXBv37bb
+          36DXX39o33yzSVInRuibOIrSbXC76v+fPs2j3qVzgwd+kibN9O6rTJEQ+M3xcRX9X73pHKv0b3eO
+          X7/5BrW+xmD059+c/u4KqG+v/NBfbVZ2jP+58WPsGR/N8cQaDdGrZqdTr63j6B/YTY3LKPWj8DTY
+          xN14dfsWDbrD8+vuuTlBPdT79dd6rZbg1Ohddn82bXi3J9PusN8d91GnVa+ossfmL9fW2Oyj0VCH
+          MX+dmkMyjAkanZ3JtVejiTWFCtsa9s0rE/4Mp3Zv1Dcplpo/N4ajKWKw0M94ZPXt7rh3YXdPLTSZ
+          kj67A3TgxCvszPzD27fOQb2G4FnhJHEW2DjrTrsD2xyPR2N0kE8brYBd0Ayj2cYPUvTFT5cow39q
+          fVAR4tCDkZDxhG6w8QArTt1lLwpTHKZsOmfmtHfRGw2nZAKwEOaUTbX2LbpOMEqXGG0SHH+foO74
+          8vbtoeusnVmA0VWMg8jxcIzmUXyDnNCjsImzwugmjL6EyI1WKz8lrT1ANrun9YGzCd0ltPoCrZpo
+          uvQTlGzW68DHCQr82VqgbSZRA50HUZI0KPLLCP7jcIO6V1bSrMkTsfvYDZwYG3QBMww2NIsj37Nf
+          dWZ+SuvOrSmQm9JuNP4NLdN0nbw7OlrAKm5mTRjw0eo+hBn4ySKKvACHRxm2Q47tkGJrLiSM0+45
+          Ov5bx8Nvf3RnLex13Lft1tvjmdPuzLzjtjt/0/rxTefVjz/iN26trg6dqL7ureMHZFGNirHnDGX+
+          ak2mE3Twl4cKUHsyuh73TLtvjR+Pktg9WgdHdBWby20MduWHIfZ0ogJtVn6S+OECFVDlrMVGNu2O
+          z4F3smFt6WxK+AQHIM9Kl0m0iV2MPN9DYZQiD8/9EBjQiRc4Rd9niL9vyr0DjGcD38ROfG+IlQii
+          BSlD8ImEdNcrQAGMf68CxYuAgpnngyqQRYCTDgU6H5iT244EV3O8HE6S48lFF+rpIpG1XTl+2HTX
+          a+CPGpuyzWXW9kAfumkUg4TICK7G1sfu1KQY9ueHA6kD4Pe1H2A7WhOklcgPRx32Ob/1E3/mB356
+          /2Hpex4OefkcZJo0PUww/Ux4ueekjl6G71y8lgo+OUHAv+G7NHb49zA63IREdRyunRgkMsWxNPLA
+          D292DvtT0Dg8XLjaAGgpxc4YzNPRMlptWexspenbXx40rnvUi/MizkniNeOaxxozXDYfB1i7NY7T
+          whhGV+Z4apkT2n50Pb26ntrD7qWJcihaRUzXR2tinVoDa/qbfTU2JyCaEsmkSms4sIbmxL6w+mDD
+          0G+AvV77M+1/E3g/9Oc4SZv/SKLwq/Sxw/9rdTpvC/5f+9V//L8/43kAjjwgRvfgnXB0EOHkgwap
+          cDbpMopJFXU/hJGIMfF/PAZzi+MEWhGgdrPVbB06xDdkden9miLmQnsYOql/i1kd2N/4nlSCCOYS
+          BI7HQe3xTxWBf+unSd2Ur9vHk+P/dus1FP0n/v8THkZ/4f98nT626//X7eOWHP+/Ifq//er1f/T/
+          n/F8y/1c9J57TEfgSDWXP9XyCvC8j8B3UguJp905WgQdUiyVO8ECfOV0uZKBnTRa+a5c4q6cVMHn
+          JqkHhkAuStIYYp9iiX3r4y9Kp+t0GWPHU0e4CX3AqQ7vQAqi1FIIcJvL9bpYSqJeVgNVc/SC+62G
+          bYOds+06+te/kFTmxO7yzTGU177FcRzFilEV4ZSaRYBgD73qHEK4QIJ8ZEhJhDqMhwZbtRqx0cna
+          Aev7UKu54FCn+G4dI3cJ3HsziBZTZ/H7Z/RBzla86hycFEBhSpsAWx4DXlFge0Ysvgw7B3Odops+
+          njubIJ2kMQ4X6RJatJo/vp6XQF46dwrU3whU7VseRl6e2oPRuWU0m806sm3ZZ18DSVNDJFEACnzi
+          s1FDzKkB4B+7NoS3E7qoCsJP+yH81B0P90No7oeQRtJVGGsbGrKbi2DyxVmfbuZzcJDOQlgVEKTT
+          KAqwEyLjh7oBr30/WQfOfYNUTTbxHMhbh2UDvn33jgnN+xm0+AnBKJyYZCxwSFIV3sPcCRL8eFIK
+          uqIk3gsUw+jc7VgpgQksYRI74UR+0HnjsWLcJNOESTsnTncMhoMCPfxkCbBpvKkCTdJozeFLUW7C
+          xF+ASBJYGB8JzF0IdZOHlgaok4k0AAW28EMnsBOoeQg3QbBOY63d+UUU3dCRAIy9hBcJkOsjO80n
+          xUoeyCoBrWn+6Y5UZ8kAVkCZxB6ObJoT/HV6Uss5I4dOeEEGPbken3V75omKO8bMX9+CvXY+2AB3
+          E2Dni02ANjHB2zrJa5agR6P4XtQmv3eI6nhoNRBZzALYfBZVgUBkvYidlYb/nxtYqhklgKhhFe4m
+          pjyfOKt1QCsP23mt6K+8Ftg59GxYJYDRqr74HlNSEi7sL5YpK+NDJYZmHYEg08IyHpz7cZLac5If
+          EaxKqqSFT2xC9HtAQXn0hCtupol/uPmIQSTuJkuaf/uAxgdA6oFRc1Iwc7NNitEtdjvIuYoSn2jp
+          k0LNFN/1oij2Tmq3TnxPtA4tv5XKSWaNeHdGHT3Q5MMisAVC6BPgj42sByBXE2gGYRxoIQKcYQJQ
+          qbfHWp0M9UCf0ClZ9LPYWayAbIV5QRDo+iRURCvs+ZvVmtmO6sGDBQfbuEKcwp0+2vQYS5yRRS8F
+          uGBcoQEwI7Vh46M8UbY0ZDGQK/UAg+dM3+kbSt+NfJxiqUjjpdS72lgeV0VjyrLYE41X/p3hKl0u
+          FRzybDgaoC1Z/V4UUKanxJWxNuPFTJBXoiHo9I2bIsaOXcpjk9RJMV8WJiTcRABaUCFn3cHEPJFq
+          E/+/yZiP5TIS/HPwwag7latCIIoTQJtKfDAIjyuivFRWEnTZCAl/WEdQR4u5BobJwaxopeusCQXY
+          pAyucnxYkLtGyXxfJuQjl5RznMpA/q3Bm8KQP5pjUKF2dzodW6dg/Mfd32xz2D0dmP0GR9Tka5ZR
+          56n4JtZ/mRkyssTPxjT97SrHRAjzbEzD0fiyO4CB5dPMqfn8mcL3vjRXSv5nYzu9Pjszx/apNexb
+          w/MMK2OfKqxXjI124b4aWWA7xxlSzn1UohjPgfYHkSznOaYud3PeKcAznwQQKLNqIALqu+DPJOl7
+          hv0nQ5lgNsOS6YnZ5TylI4R4ZyUQUk5pUGzlj9p0xrxb0Vrii6xDSthdGOVVJWUQdxmKRKEPVG1M
+          x9emWDM2Y5PWy/PuxrFzz2bNsT0iDMZYaQZ++B7tCIW5rgTVScZzvnHANspqUnFx8mLqJejqi1U5
+          pCO7os4l+VLJLyOTBsftemwqcBygpbfn5W29nETQ6yhOfz/O/DT271FRwmCukyi2Z9FdNSCnOXA2
+          GB175SQ3HJbTp4EqvxRwiA6rbY2A9DD42HvAMTdwN5wLlmMPMIh5Q9evhiwKNnPZWturwTnlHeVc
+          ZaiMDcrKAolYEAUFffaux2NyZOBqPDofdy9BG3HG47xa2ugMIM2CbpRYc1vjCs0qc+/W5r2p9dEU
+          zEsaKqytNO3SqimrMSSW39YBhxFDszvEPgm52At9+7no21vQl+lWberbuv1omZ+uRuNpIxPZbdCT
+          njWZjIA8o18bsvTqbXgWgnHSaAAtPo2tqXnZnfzckARZalaUzEVgJUzbenLXU3Myldrpcqq16ptX
+          0wu9jS6zWhvwsIZ9CVwTXQ26dz0gEtoz5ckUpFifzNQc9qyBPjDVmQQtyIW7EqQtQNqZCaEf/1Mp
+          6KrvUNqFClLoghH5qf6DIsYFTGe5itD0SDk2WaUoyD5yJjYyA9T6nLP27235pSO/vPqs4JkwdjRk
+          C0Uwye9t7b2jvWsoadB0CVxvSJaM4JRe2+prR31VECY4rZCOhi5Mla1y6WioglTZgspGQ5WgSuBM
+          NBqKDFVPQpKKhi5Ez1DghLOKMFSzljFVpsufocyf11V7W1dPVezXCb5iJtoo61KYb1VRMEgW5yrE
+          IP0hehiQHghqSD6KIIikVYj/XOY5C3/ZyDFJY6ZecuYbF2EeaZjN4xt+moklfcQAE/pmkyhChD4s
+          U8TSY2KIrIYjSkTaCEQyxqAkOUoJlxwVcGjwb+ugGWHZQ+Lp8viHNZ3QzjhoA7VJ6EaLGiJhkAVM
+          PWUWrEU9c86keRZdP2pYWUOIT0Vn1MBeXlkDk5x4nV5PoHOBQppGhvVFaVxDFy2IFr+3Wx3mXD9q
+          Fp11bIXzaBAtst5JeBfNDWhZz+baIIgkKouNjwOer+NDQXOHDOgd+i450JsAT+AAp4VlEvU5HRib
+          SGUMlsbKgnEokWkuS8hHKV/cUt8Z5q5zmojSJxfdPjFISlpVWmOBoIxVlJ7mPIFZ1heYvvNL4nhn
+          vZXkPKVOc1y024eqNWSD27KGxWHmkaaQlGz98v4zoCd2r9WLaewaICjJNHXcJW/Ge28gBX8VkNYJ
+          09rMzRlErkMS1DkwuEYHWd76YK8mbdJEJF7zJiDWN2Ll1CBq2yJVL5CkLMiJxipVwbsEXZENEKAG
+          1vDnXFOw9hI5OcLnagnep1ATWcfP0RNkKPsoifKl3aEmOLCSU8PpWGyrfPLTZbRJWQf5zkZxD4sV
+          FzawWp+3VrdLq+m+VnlLWqW2KuSBSva5WHH5LpfaQVldyQ4Xq5D2tzgWaXeLj07d3WKF0n5Wk4YY
+          BtnVIh6S9+7dCq/IQEBywAjHOHDu8mxv9X6XIJ8HMUsc3WcEtEK+mcI3KzMaEiZX6FjPGIk7XgkJ
+          eV6qMKpIZoCdRgl1NWAptNEaEKJKopeRtF5g7bxKBpfInTfh+8x8DjLICef/LXyerycYgrm/gOnk
+          Tu1Gyvc1uP6hnCBeGBeoKeYKn1hfVwCzVs6CbGRpkC2qtcbnp92G6I31Q6oySc+eDBa+XA8n1vnQ
+          7Nunv03NoisGfV6Js+e+3q30emkN7TNrQFPyTIGa3fHTsXTP/w+wfBp3r+wJ8/oG3csrezqyzf65
+          +TxE01JEwAJ0l9kPwfTR7HrGLkYl1ekBE3EwgJ8GkEWOqYz3oAzIcSauL97LnpLYwJaEVD9d8OKD
+          jpo8R0cwEhTNyAUyRA8xoRkOiOpJI3InyY/p1Q7eson6Eb9/QnieNZBxzeNohRwBDgiclFyUCSNE
+          cBL/lSmWppwv2SZSmb0qOy7Bvyn7Burshcp7+VKsIiyD0MH5WtJCLoHy6uxWjIp/Vdp3RiOirkXs
+          IxmgMg+7RK+pnrFM7zIbRf2Ja7a9nrlaGS7wtJTt8szbKrFouzHJe+c5Js3+7UYj7ZcfKAugz+49
+          E4PiYLMKpe/3qmudOUpjfplShLT8MEKCvmDwTwiTz6NNmHmiT2EHxtcyoSQmISsR7rSWBROiAGna
+          vH5Shnq7fQXIvYwrOf5o0C1S6ozAx3vUOUF//auvOLfF4Rb8Nv9zcdiZeO9MZGrunK+mB6WW0+xU
+          h44iS6d3p9Nu74IEimVWUH00K1AxLzl1Rrk26C2xeyMNi2SUN4k2pjqPFeStH5KQGJhTJXZQGJef
+          WCXn/ZSNy+88omr9kETFRH2Cz+9Lw3oqA5czMWNkiZ1F0MvO8BCXiR5dzcd+2G625g3x0cr/5j0p
+          EO0SCF4l17HvOg4k48ghHiWu3+Xjbc/OV7Sgr30ndUry+Sx6I80gfCMflBNJFGn17P64+ykT3yw2
+          oJ+F+IB9+dOCBGavctazVNbLGki+joeAB77z7r7zDsplXTGFWfgBmu0XWBfhJguFL7nLtFyTvAY/
+          N0a1fe44S5lc3fN/Dmmrjiy0dkK0M4iygx7gmnca2emrRpaDaKBj9INgGi5W9aL/XYay/SSUWxRf
+          jCnCdUyOvpI0OBNydp7rJ6NTxFbPTdCu3YWtoY1G+qwJ9xzaftEfYMp3R+ftfTrX+Ku0c83nACVT
+          AJsbqgfCN3zyQfaB3ymLUHMwHVvd4TnNQI+tKxqzHUuxpLNeB/f5pYHnBxEv9OPkTXLnz6jWDMLZ
+          LDn9wI4B5U7ai7JwRws4xZA0tBA09NiuLP0JBHYaHBTJghyzpIqMBRWkUrZ2NLT44iT8EI7A9WWJ
+          Q4SVU+MUijI0uVwN85Y44albp+yYU8kG6h/k+/KESS9a3+8X3LNjP3qIL7Ec3yUqPwqg1Bc2/ZVa
+          eXtfqdB38tU+izv28pbu7rNIdWUngEpA7KfYpgfASHiRm8MTDZAe9RdwbXRYBUvDdsl+UqyyPd0h
+          LjIuzWD54XpDDLiM/e9aQvRdmWuZj/2zjJ7ZvSS/0CMhztT636mflL2+Yz6AG4DiMrTbIrumJlwu
+          +RpRzltP9Nwlwn3OzZk4eVDCyBwo8xK0SEhZ5Ea2KnVJv4BDTLYimIYR7rEnWop8Gpo57g1hGZr4
+          oAro+wSJ2yYCmST7DRYlSkoJ4qMkWgkthtZOukzIb7wgJ0TRfH6YQLAP+unsdPSVlNDT1rHAbzJt
+          SmMdFYBwRe68Fn1PGjfs43zKvmzO89QISreyyDUe7EmaXbqjhbziXS3EL+JIOxDSXaPmnPzUjO14
+          HnGcto1RkjxnA9whWIJqCOU2UpUgOS7NNUhpjReinbLtVzbAZDOrHCB2EvlsHveuTXU/SwnUij4C
+          zALT7Ex5KMj2v7MUonpDSR68KXkmeUgi1ej7HAI79P7LBsf3nGpGRklOPkpS+5PVn15AyEbx10k2
+          zOS2Ab18qfiy++G7MK3zC3CSX4rE+xaMbE4/gflotUgqkc+EFehxOkta6RfH9JUjiSppWfUGOlLG
+          HYXbaEoCtBQ2v4vGv5XB7nETTW+0Z9qW8Z++PNmgPhQGWjZx3QWucCyrei1JV0hKBSayCciMhUAW
+          +IUjBt3/M8Zrahv88HAeUB5wow25fRPgW4eYFHjxAwqSKQmiF9ASXFAmndhrCHRJBPBEYyAvwgk1
+          JjFZFtI8dQBPNIfvfoI8nMI6N6uV2J46gusHNuU8xPiBKNZP9CKkwQpyjald+txDsUv90bvcFoQG
+          NAshNGmWUXTSFK/WTCNkL+/RaypjL5RbpEyx1knekQPKjHJ+4YRegInk20v29QPrfLTGoUF+wgQo
+          Tn67pF5QPbyBzneMT4i9hajbBmfrfjWLAoF2Qt+k5g10oAYdB3rIrvA/Q/ZCO/WR8TsxMj/wy+gf
+          itG4iMMZmnpROBmCGAMbu5iflanEUrCqJQgZrGT3sqtcOiT3f8n1W2qvxYqRAoNNqYGkkYECzixh
+          ERtZLIoFGKLMYMqPbooZpxamXbhRbGSId+aCpWcfc6yOLruJzEdGvu5n1uUnS8VpMS5dJR/WHrQC
+          VjYt5GcGztVNseqxUJIlmzPi8cMkVHo1Vt+hecmzSQLQnUab/qSIumlWpWO2JC6LKi2/Wsj3X+mF
+          9otcrwmuoZX4bs1+X++DnNrmSRL1Rjz53UNyt9/Gdy6I+gKToAkcVUPgaNBkZl09JS4lOZWZyhrt
+          SZr0DypiORrm5k5cgmfbj8ZL7Sq8dNAotw66TiMrxhHquixjILWf/EgSyRCztsour7b6T5rlH+cm
+          iXrKxh35KyYCxthxl4a2Xtvy24TqJaxYxg77DXOXBX0jLKi+Flut6BYZLdHqskITsmFkPFMaApFZ
+          SJxDmipWXKga7kbS+pwu+7kNmnvEJky5s2LW+sylHh9V4S0zL1smXCHAz+LsPX6IQgGr/gUKBran
+          w7/7uBPLRIGCTLBIDLHwV/otIHTrBBvtNLkEQ9MvBoPh2ooeQgcy6o6GnP2ifRIIgSqN5vRmQNMl
+          Ktqog2fBsu6C3yhCdutfwJAo7AVF4CdESGBeDG+WpS78yI4i51JKjbWryJTBSgFUkki/RUl+sveh
+          tt7MAt99R3Hy2wQqyMv/bedqWhMGgujdX2FzKBHEWw/VW60VoaWilh5KETFBQlMjxhQ8+N87O7Ob
+          ZD9iDAXpYd5FXLKzm92Z2dnZ7MM1fbsOtXtIzke/k8DyYnmZ1GJc/tAodjFoXALdh6oqI3Dr2H2W
+          kqP7cBOlB8zOw/pB9SGGy1BGFocPgnUQHFxOYtTVOQs7mtH1gjBd7yPkKfU9/PqD8nOUhpC5f+Rw
+          FsUQwf1ESZZSuSRHXsMGbhUE7fH0jTiTzTagh5NA5S96EfgCqxM4u+rqBtqj8Qh92+B7WsoUVi8P
+          OaOKAmfEpQ3TECUtjruw35/HEYzVk9Bld01PcDmJZkCj6Of+zny9ZLtINps49D8+LbPryljHvm+i
+          YFIRSZ8k/9Xn7XRZxuESyaqIhXW2pLr0s/DrqlNOgU06Wrps0/nDgbnCyZoRmuQhLoiBe2IsD/kV
+          Hus3H+f9qvmOIFJ4O0NrqzdP+oEADYXu16m5ZmpxOjtYyqGQv/BVgkC9wk3hcNwfw7z73jDJYqLE
+          Vg+jtyizuuXk6KTtgzZpKjqP9BDF5BA9a+Ev2im+fECBRLYK0rCivtuqiv1LtqhfHTdtoWm4WmF4
+          lm3XHfHUqV+D0Nnae9kjEcizwQuGolHw7xyLBhLOTh8l6/5dn7UlJtsaRpUvxqUa5oZkcKm+0wjU
+          ary4eHgSGc6cFbHVmj4vZ6PxZL4YzZYvr4++Frt09VAGwrE86rku3zaDwWAwGAwGg8FgMBgMxrXx
+          C8ueKp8AeAAA
+          MOTIONBLUR_SOURCE_BASE64
+          base64 --decode "$RUNNER_TEMP/motionblur-source.tar.gz.b64" \
+            | tar -xz -C "$GITHUB_WORKSPACE/motionblur-src"
+          test -s "$GITHUB_WORKSPACE/motionblur-src/CMakeLists.txt"
+          test -s "$GITHUB_WORKSPACE/motionblur-src/src/main.cpp"
+          test -s "$GITHUB_WORKSPACE/motionblur-src/manifest.json"
+
+      - name: Configure 32-bit ARM build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
+          test -f "$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+          cmake -S "$GITHUB_WORKSPACE/motionblur-src" \
+            -B "$GITHUB_WORKSPACE/build-motionblur-armv7" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compile libMotionBlur.so
+        run: cmake --build "$GITHUB_WORKSPACE/build-motionblur-armv7" --target MotionBlur --parallel 2
+
+      - name: Verify and package the ARMv7 mod
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD="$GITHUB_WORKSPACE/build-motionblur-armv7"
+          SRC="$GITHUB_WORKSPACE/motionblur-src"
+          DIST="$GITHUB_WORKSPACE/dist"
+          SO="$(find "$BUILD" -type f -name 'libMotionBlur.so' -print -quit)"
+          test -n "$SO"
+
+          readelf -h "$SO" | grep -q 'Class:.*ELF32'
+          readelf -h "$SO" | grep -q 'Machine:.*ARM'
+          readelf -d "$SO" | grep -q 'libpreloader.so'
+
+          mkdir -p "$DIST/MotionBlur"
+          cp "$SO" "$DIST/MotionBlur/libMotionBlur.so"
+          cp "$SRC/manifest.json" "$DIST/MotionBlur/manifest.json"
+          cp "$SO" "$DIST/libMotionBlur.so"
+          cp "$SRC/manifest.json" "$DIST/manifest.json"
+          (cd "$DIST" && zip -qr MotionBlur-armv7.levipack MotionBlur)
+
+          {
+            echo 'ABI=armeabi-v7a'
+            echo 'ANDROID_PLATFORM=android-24'
+            echo 'NDK=26.1.10909125 (r26b)'
+            echo 'PRELOADER_REPOSITORY=https://github.com/mynameisgoodlen/preloader-android-32bit.git'
+            echo 'PRELOADER_COMMIT=492de78cb0ed2c71074ba12bd41cf60862388e6'
+            echo 'ELF_HEADER:'
+            readelf -h "$SO" | grep -E 'Class:|Machine:|Flags:'
+            echo 'DT_NEEDED:'
+            readelf -d "$SO" | grep NEEDED || true
+          } > "$DIST/build-info.txt"
+
+      - name: Upload ready-to-import mod
+        uses: actions/upload-artifact@v4
+        with:
+          name: MotionBlur-ARMv7
+          path: |
+            dist/MotionBlur-armv7.levipack
+            dist/libMotionBlur.so
+            dist/manifest.json
+            dist/build-info.txt
+          if-no-files-found: error
+          retention-days: 14
