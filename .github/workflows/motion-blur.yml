@@ -9,17 +9,26 @@ permissions:
 jobs:
   build:
     name: Build ARMv7 Motion Blur mod
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
       - name: Prepare workspace
         uses: actions/checkout@v4
 
-      - name: Install Android NDK r26b
-        uses: android-actions/setup-android@v3
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@v4
         with:
-          ndk-version: 26.1.10909125
+          packages: platform-tools
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android NDK r26b
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26b
+          add-to-path: false
 
       - name: Install CMake, Ninja and Android platform
         shell: bash
@@ -159,10 +168,15 @@ jobs:
 
       - name: Configure 32-bit ARM build
         shell: bash
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/26.1.10909125"
+          if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
+            echo "::error::The NDK setup action did not return its installation path."
+            exit 1
+          fi
           test -f "$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
           cmake -S "$GITHUB_WORKSPACE/motionblur-src" \
             -B "$GITHUB_WORKSPACE/build-motionblur-armv7" -G Ninja \
