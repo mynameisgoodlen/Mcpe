@@ -1,0 +1,845 @@
+# Grassier Grass - self-contained build workflow (armeabi-v7a)
+# Put this single file at .github/workflows/build.yml in an empty repo, then
+# Actions -> "Build Grassier Grass (armeabi-v7a)" -> Run workflow.
+name: Build Grassier Grass (armeabi-v7a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdk_ref:
+        description: "preloader-android tag/branch (leave empty = auto)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Write CMakeLists.txt
+        run: |
+          mkdir -p "$(dirname 'CMakeLists.txt')"
+          cat > 'CMakeLists.txt' <<'GG_EOF_0'
+          cmake_minimum_required(VERSION 3.22)
+          project(GrassierGrass LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          # Path to a checkout of LiteLDev/preloader-android (headers only are used).
+          set(PRELOADER_SDK "" CACHE PATH "Path to the preloader-android checkout")
+          if(NOT EXISTS "${PRELOADER_SDK}/include/pl/Mod.hpp")
+            message(FATAL_ERROR "PRELOADER_SDK='${PRELOADER_SDK}' does not contain include/pl/Mod.hpp")
+          endif()
+
+          include(FetchContent)
+          FetchContent_Declare(fmt
+            URL https://github.com/fmtlib/fmt/archive/refs/tags/11.2.0.tar.gz)
+          FetchContent_Declare(nlohmann_json
+            URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz)
+          set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
+          set(JSON_Install OFF CACHE BOOL "" FORCE)
+          FetchContent_MakeAvailable(fmt nlohmann_json)
+
+          # --- tiny stand-in for libpreloader.so --------------------------------------
+          # The real libpreloader.so is already loaded inside the launcher process. We only need
+          # its name recorded as DT_NEEDED in our mod so the Android linker resolves the SDK
+          # symbols against it. The stub is NOT shipped.
+          add_library(preloader_stub SHARED cmake/preloader_stub.cpp)
+          set_target_properties(preloader_stub PROPERTIES
+            OUTPUT_NAME preloader
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/stub")
+          target_link_options(preloader_stub PRIVATE "-Wl,-soname,libpreloader.so")
+
+          # --- the mod ------------------------------------------------------------------
+          add_library(grassier_grass SHARED
+            src/Mod.cpp
+            src/GlHooks.cpp
+            src/ShaderPatch.cpp)
+          add_dependencies(grassier_grass preloader_stub)
+
+          target_include_directories(grassier_grass PRIVATE "${PRELOADER_SDK}/include")
+          target_compile_definitions(grassier_grass PRIVATE FMT_HEADER_ONLY=1)
+          target_compile_options(grassier_grass PRIVATE -O2 -Wall -Wno-unused-parameter)
+          target_link_libraries(grassier_grass PRIVATE fmt::fmt-header-only nlohmann_json::nlohmann_json log)
+          target_link_options(grassier_grass PRIVATE
+            "-L${CMAKE_BINARY_DIR}/stub" "-Wl,--no-as-needed" "-lpreloader"
+            "-Wl,--unresolved-symbols=ignore-all" "-Wl,-s")
+          GG_EOF_0
+
+      - name: Write cmake/preloader_stub.cpp
+        run: |
+          mkdir -p "$(dirname 'cmake/preloader_stub.cpp')"
+          cat > 'cmake/preloader_stub.cpp' <<'GG_EOF_1'
+          // Intentionally empty: only the SONAME "libpreloader.so" matters (see CMakeLists.txt).
+          extern "C" void gg_preloader_stub() {}
+          GG_EOF_1
+
+      - name: Write manifest.json
+        run: |
+          mkdir -p "$(dirname 'manifest.json')"
+          cat > 'manifest.json' <<'GG_EOF_2'
+          {
+            "name": "GrassierGrass",
+            "type": "preload-native",
+            "entry": "libgrassier_grass.so",
+            "version": "0.1.0",
+            "author": "LeviLauncher mod project",
+            "description": "Grass and foliage sway in the wind. Light on the GPU, made for low-end phones (armeabi-v7a)."
+          }
+          GG_EOF_2
+
+      - name: Write src/ShaderPatch.hpp
+        run: |
+          mkdir -p "$(dirname 'src/ShaderPatch.hpp')"
+          cat > 'src/ShaderPatch.hpp' <<'GG_EOF_3'
+          // Grassier Grass - GLSL analysis + wind patch (pure C++, no GL / SDK deps)
+          #pragma once
+          #include <string>
+
+          namespace gg {
+
+          struct PatchResult {
+              bool        isTerrainCandidate = false; // looks like a terrain (RenderChunk) vertex shader
+              bool        patched            = false;
+              std::string reason;                     // human readable, for the log
+          };
+
+          // Patches `src` in place when it is a terrain vertex shader we understand.
+          // Never throws; on any doubt returns patched=false and leaves `src` untouched.
+          PatchResult patchTerrainVertexShader(std::string& src);
+
+          // Cheap pre-filter (runs once per shader creation, never per frame).
+          bool looksLikeVertexShader(const std::string& src);
+
+          } // namespace gg
+          GG_EOF_3
+
+      - name: Write src/ShaderPatch.cpp
+        run: |
+          mkdir -p "$(dirname 'src/ShaderPatch.cpp')"
+          cat > 'src/ShaderPatch.cpp' <<'GG_EOF_4'
+          #include "ShaderPatch.hpp"
+
+          #include <cctype>
+          #include <cstring>
+
+          namespace gg {
+          namespace {
+
+          bool has(const std::string& s, const char* needle) {
+              return s.find(needle) != std::string::npos;
+          }
+
+          // Is `word` present as a whole identifier (not a substring of a longer one)?
+          bool hasIdent(const std::string& s, const char* word) {
+              const size_t n = std::strlen(word);
+              size_t pos = 0;
+              while ((pos = s.find(word, pos)) != std::string::npos) {
+                  const bool leftOk = pos == 0 || !(std::isalnum((unsigned char)s[pos - 1]) || s[pos - 1] == '_');
+                  const char r      = pos + n < s.size() ? s[pos + n] : ' ';
+                  const bool rightOk = !(std::isalnum((unsigned char)r) || r == '_');
+                  if (leftOk && rightOk) return true;
+                  pos += n;
+              }
+              return false;
+          }
+
+          // Index of the first occurrence of identifier `word`, or npos.
+          size_t findIdent(const std::string& s, const char* word) {
+              const size_t n = std::strlen(word);
+              size_t pos = 0;
+              while ((pos = s.find(word, pos)) != std::string::npos) {
+                  const bool leftOk = pos == 0 || !(std::isalnum((unsigned char)s[pos - 1]) || s[pos - 1] == '_');
+                  const char r      = pos + n < s.size() ? s[pos + n] : ' ';
+                  const bool rightOk = !(std::isalnum((unsigned char)r) || r == '_');
+                  if (leftOk && rightOk) return pos;
+                  pos += n;
+              }
+              return std::string::npos;
+          }
+
+          // Index just after the ';' of the LAST "gl_Position = ...;" statement. npos if none.
+          size_t endOfLastGlPositionAssign(const std::string& s) {
+              size_t from = std::string::npos;
+              size_t pos  = 0;
+              while ((pos = s.find("gl_Position", pos)) != std::string::npos) {
+                  size_t q = pos + 11;
+                  while (q < s.size() && (s[q] == ' ' || s[q] == '\t')) ++q;
+                  if (q < s.size() && s[q] == '=' && (q + 1 >= s.size() || s[q + 1] != '=')) from = pos;
+                  pos += 11;
+              }
+              if (from == std::string::npos) return std::string::npos;
+              const size_t semi = s.find(';', from);
+              return semi == std::string::npos ? std::string::npos : semi + 1;
+          }
+
+          // Start of the line containing `pos`.
+          size_t lineStart(const std::string& s, size_t pos) {
+              const size_t nl = s.rfind('\n', pos);
+              return nl == std::string::npos ? 0 : nl + 1;
+          }
+
+          // ---------------------------------------------------------------------------
+          // The wind effect. Runs AFTER gl_Position has been computed (clip space), so it
+          // needs no knowledge of the game's own world-space variable names.
+          //
+          // Cost: vertices that fail the cheap foliage mask return after 2 compares.
+          // Foliage vertices do 2 sin + a handful of mads. No texture fetch, no loops.
+          // ---------------------------------------------------------------------------
+          const char* kEffect = R"GLSL(
+          // ---- Grassier Grass (injected) ----
+          #define GG_AMPLITUDE 0.16
+          #define GG_SPEED 1.6
+          #define GG_MAX_DIST 40.0
+          #define GG_PROJ_X 0.75
+          uniform highp float u_gg_time;
+          void gg_apply_wind() {
+              // Foliage mask: biome-tinted vertices (grass, ferns, leaves) have a green-ish
+              // vertex colour; plain AO-shaded blocks are perfectly grey (r == g == b).
+              mediump vec3 c = a_color0.rgb;
+              if (c.g - c.r < 0.04) return;
+              // Anchor: plants are fixed at the bottom of their quad, free at the top.
+              // fract() of the local y keeps full blocks (integer heights) completely still.
+              highp float h = fract(a_position.y);
+              if (h < 0.02) return;
+              // clip-space w ~ view depth: skip far away foliage (cheap LOD)
+              if (gl_Position.w > GG_MAX_DIST) return;
+              highp float t  = u_gg_time * GG_SPEED;
+              highp float ph = a_position.x * 0.9 + a_position.z * 1.3;
+              highp float s  = sin(t + ph) * 0.6 + sin(t * 1.7 + ph * 2.1) * 0.4;
+              gl_Position.x += s * (h * h * GG_AMPLITUDE) * GG_PROJ_X;
+          }
+          // ---- end Grassier Grass ----
+          )GLSL";
+
+          } // namespace
+
+          bool looksLikeVertexShader(const std::string& src) {
+              // Vertex shaders always write gl_Position; fragment shaders never do.
+              return src.size() > 120 && has(src, "gl_Position") && has(src, "main");
+          }
+
+          PatchResult patchTerrainVertexShader(std::string& src) {
+              PatchResult r;
+              if (!looksLikeVertexShader(src)) { r.reason = "not a vertex shader"; return r; }
+              if (has(src, "gg_apply_wind"))   { r.reason = "already patched";     return r; }
+
+              // Terrain (RenderChunk) vertex layout: position + colour + two UV sets, and no
+              // normals/tangents/skinning (entities, items, particles use other layouts).
+              const bool terrain = hasIdent(src, "a_position") && hasIdent(src, "a_color0") &&
+                                   hasIdent(src, "a_texcoord0") && hasIdent(src, "a_texcoord1") &&
+                                   !hasIdent(src, "a_normal") && !hasIdent(src, "a_tangent") &&
+                                   !hasIdent(src, "a_bitangent") && !hasIdent(src, "a_indices") &&
+                                   !hasIdent(src, "a_weight");
+              if (!terrain) { r.reason = "attribute layout is not terrain"; return r; }
+              r.isTerrainCandidate = true;
+
+              // Insert our function right before the line holding "void main".
+              const size_t mainIdent = findIdent(src, "main");
+              const size_t mainVoid  = src.find("void main");
+              if (mainVoid == std::string::npos || mainIdent == std::string::npos) { r.reason = "no main()"; return r; }
+
+              const size_t assignEnd = endOfLastGlPositionAssign(src);
+              if (assignEnd == std::string::npos || assignEnd < mainVoid) {
+                  r.reason = "no gl_Position assignment inside main()";
+                  return r;
+              }
+
+              // Attributes must be declared before the injected function references them.
+              const size_t posDecl = findIdent(src, "a_position");
+              const size_t colDecl = findIdent(src, "a_color0");
+              if (posDecl >= mainVoid || colDecl >= mainVoid) {
+                  r.reason = "attributes not declared before main()";
+                  return r;
+              }
+
+              // Apply the later insertion first so the earlier index stays valid.
+              src.insert(assignEnd, "\n    gg_apply_wind();");
+              src.insert(lineStart(src, mainVoid), kEffect);
+
+              r.patched = true;
+              r.reason  = "patched";
+              return r;
+          }
+
+          } // namespace gg
+          GG_EOF_4
+
+      - name: Write src/GlHooks.hpp
+        run: |
+          mkdir -p "$(dirname 'src/GlHooks.hpp')"
+          cat > 'src/GlHooks.hpp' <<'GG_EOF_5'
+          // Grassier Grass - OpenGL ES hooks (shader source patching + time uniform feeding)
+          #pragma once
+
+          namespace gg {
+
+          // Installs all hooks. Safe to call more than once. Never throws.
+          void installHooks();
+
+          // Hooks cannot be removed safely while the game renders, so disable() just
+          // turns every detour into a pass-through.
+          void setEnabled(bool enabled);
+
+          // Writes <data dir>/status.txt (counters + which hook paths are active).
+          void flushStatus();
+
+          } // namespace gg
+          GG_EOF_5
+
+      - name: Write src/GlHooks.cpp
+        run: |
+          mkdir -p "$(dirname 'src/GlHooks.cpp')"
+          cat > 'src/GlHooks.cpp' <<'GG_EOF_6'
+          #include "GlHooks.hpp"
+          #include "ShaderPatch.hpp"
+
+          #include <pl/memory/Hook.hpp>
+
+          #include <android/log.h>
+          #include <dlfcn.h>
+          #include <sys/stat.h>
+          #include <time.h>
+          #include <unistd.h>
+
+          #include <atomic>
+          #include <cmath>
+          #include <cstdio>
+          #include <cstring>
+          #include <mutex>
+          #include <string>
+          #include <unordered_map>
+          #include <vector>
+
+          #define GG_TAG "GrassierGrass"
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, GG_TAG, __VA_ARGS__)
+          #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, GG_TAG, __VA_ARGS__)
+
+          namespace gg {
+          namespace {
+
+          // ---- minimal GLES types (no GLES headers needed at build time) --------------
+          using GLuint  = unsigned int;
+          using GLint   = int;
+          using GLsizei = int;
+          using GLenum  = unsigned int;
+          using GLchar  = char;
+          using GLfloat = float;
+          constexpr GLenum kCompileStatus = 0x8B81; // GL_COMPILE_STATUS
+          constexpr GLenum kLinkStatus    = 0x8B82; // GL_LINK_STATUS
+
+          using PFN_ShaderSource       = void (*)(GLuint, GLsizei, const GLchar* const*, const GLint*);
+          using PFN_CompileShader      = void (*)(GLuint);
+          using PFN_AttachShader       = void (*)(GLuint, GLuint);
+          using PFN_LinkProgram        = void (*)(GLuint);
+          using PFN_UseProgram         = void (*)(GLuint);
+          using PFN_GetShaderiv        = void (*)(GLuint, GLenum, GLint*);
+          using PFN_GetShaderInfoLog   = void (*)(GLuint, GLsizei, GLsizei*, GLchar*);
+          using PFN_GetProgramiv       = void (*)(GLuint, GLenum, GLint*);
+          using PFN_GetUniformLocation = GLint (*)(GLuint, const GLchar*);
+          using PFN_Uniform1f          = void (*)(GLint, GLfloat);
+          using PFN_EglGetProcAddress  = void* (*)(const char*);
+
+          // ---- shared state -----------------------------------------------------------
+          constexpr GLuint kMaxPrograms = 8192;
+          constexpr int    kMaxDumps    = 8;
+
+          struct Helpers { // un-hooked GL entry points we call ourselves
+              PFN_GetShaderiv        getShaderiv        = nullptr;
+              PFN_GetShaderInfoLog   getShaderInfoLog   = nullptr;
+              PFN_GetProgramiv       getProgramiv       = nullptr;
+              PFN_GetUniformLocation getUniformLocation = nullptr;
+              PFN_Uniform1f          uniform1f          = nullptr;
+          };
+
+          struct State {
+              std::atomic<bool> enabled{true};
+              std::atomic<int>  locPlusOne[kMaxPrograms]; // 0 = program is not patched
+
+              std::mutex                                     m;
+              std::unordered_map<GLuint, std::string>        patchedShaders; // shader id -> ORIGINAL source
+              std::unordered_map<GLuint, std::vector<GLuint>> attached;      // program id -> shader ids
+              std::vector<unsigned long long>                dumpedHashes;
+
+              // counters (relaxed, only for status.txt)
+              std::atomic<unsigned> shadersSeen{0}, vertexSeen{0}, candidates{0}, patched{0}, compileFailed{0},
+                  programsPatched{0}, uniformSets{0};
+
+              std::string dir;
+              Helpers     gl;
+              int  hookCount[3]   = {0, 0, 0}; // per path: 0=libGLESv3  1=libGLESv2  2=eglGetProcAddress
+              bool installed      = false;
+              State() { for (auto& a : locPlusOne) a.store(0, std::memory_order_relaxed); }
+          };
+
+          State& S() { static State* s = new State(); return *s; } // leaked on purpose (never destroyed)
+
+          thread_local int t_depth = 0; // re-entrancy guard: several hook paths may chain into each other
+          struct Guard {
+              Guard() { ++t_depth; }
+              ~Guard() { --t_depth; }
+          };
+
+          // ---- small utilities --------------------------------------------------------
+          std::string packageName() {
+              char buf[256] = {0};
+              FILE* f = fopen("/proc/self/cmdline", "rb");
+              if (f) { fread(buf, 1, sizeof(buf) - 1, f); fclose(f); }
+              std::string s(buf);
+              const size_t colon = s.find(':');
+              if (colon != std::string::npos) s.resize(colon);
+              return s.empty() ? "org.levimc.launcher" : s;
+          }
+
+          void mkdirs(const std::string& path) {
+              for (size_t i = 1; i < path.size(); ++i)
+                  if (path[i] == '/') mkdir(path.substr(0, i).c_str(), 0777);
+              mkdir(path.c_str(), 0777);
+          }
+
+          bool fileExists(const std::string& p) { return access(p.c_str(), F_OK) == 0; }
+
+          unsigned long long fnv1a(const std::string& s) {
+              unsigned long long h = 1469598103934665603ULL;
+              for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+              return h;
+          }
+
+          float nowSeconds() {
+              timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              const double t = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+              return (float)std::fmod(t, 6000.0); // keep float precision high
+          }
+
+          void writeFile(const std::string& path, const std::string& data) {
+              FILE* f = fopen(path.c_str(), "wb");
+              if (!f) return;
+              fwrite(data.data(), 1, data.size(), f);
+              fclose(f);
+          }
+
+          // Dumps terrain-like vertex shaders so the patch can be tuned for the exact game version.
+          void maybeDump(const std::string& original, const std::string& patched, const char* reason) {
+              State& s = S();
+              const unsigned long long h = fnv1a(original);
+              int index;
+              {
+                  std::lock_guard<std::mutex> lk(s.m);
+                  if ((int)s.dumpedHashes.size() >= kMaxDumps) return;
+                  for (auto x : s.dumpedHashes) if (x == h) return;
+                  s.dumpedHashes.push_back(h);
+                  index = (int)s.dumpedHashes.size();
+              }
+              std::string out = "// Grassier Grass shader dump #" + std::to_string(index) + "\n// result: " + reason +
+                                "\n// ===== ORIGINAL (as the game submitted it) =====\n" + original.substr(0, 90000);
+              if (!patched.empty()) out += "\n// ===== PATCHED =====\n" + patched.substr(0, 90000);
+              writeFile(s.dir + "/dump_" + std::to_string(index) + ".vert.txt", out);
+              LOGI("dumped shader #%d (%s, %zu bytes)", index, reason, original.size());
+          }
+
+          // ---- hook bodies ------------------------------------------------------------
+          void onShaderSource(PFN_ShaderSource orig, GLuint shader, GLsizei count, const GLchar* const* strings,
+                              const GLint* lengths) {
+              State& s = S();
+              s.shadersSeen.fetch_add(1, std::memory_order_relaxed);
+              if (!s.enabled.load(std::memory_order_relaxed) || count <= 0 || !strings) {
+                  orig(shader, count, strings, lengths);
+                  return;
+              }
+
+              std::string src;
+              for (GLsizei i = 0; i < count; ++i) {
+                  if (!strings[i]) continue;
+                  const size_t len = (lengths && lengths[i] >= 0) ? (size_t)lengths[i] : std::strlen(strings[i]);
+                  src.append(strings[i], len);
+              }
+
+              if (!looksLikeVertexShader(src)) {
+                  { std::lock_guard<std::mutex> lk(s.m); s.patchedShaders.erase(shader); }
+                  orig(shader, count, strings, lengths);
+                  return;
+              }
+              s.vertexSeen.fetch_add(1, std::memory_order_relaxed);
+
+              std::string work = src;
+              const PatchResult r = patchTerrainVertexShader(work);
+
+              // Loose match for the dump: anything that smells like terrain, even if we could not patch it.
+              const bool smellsLikeTerrain = src.find("a_color0") != std::string::npos &&
+                                             src.find("a_position") != std::string::npos &&
+                                             src.find("a_texcoord0") != std::string::npos;
+              if (smellsLikeTerrain) maybeDump(src, r.patched ? work : std::string(), r.reason.c_str());
+
+              if (r.isTerrainCandidate) s.candidates.fetch_add(1, std::memory_order_relaxed);
+
+              if (r.patched) {
+                  { std::lock_guard<std::mutex> lk(s.m); s.patchedShaders[shader] = src; }
+                  s.patched.fetch_add(1, std::memory_order_relaxed);
+                  const char* p = work.c_str();
+                  const GLint n = (GLint)work.size();
+                  orig(shader, 1, &p, &n);
+                  return;
+              }
+
+              { std::lock_guard<std::mutex> lk(s.m); s.patchedShaders.erase(shader); }
+              orig(shader, count, strings, lengths);
+          }
+
+          // Safety net: if a patched shader does not compile, put the original back so the game
+          // never loses its terrain because of us.
+          void onCompileShader(PFN_CompileShader origCompile, PFN_ShaderSource origSource, GLuint shader) {
+              State& s = S();
+              origCompile(shader);
+              if (!s.gl.getShaderiv) return;
+
+              std::string original;
+              {
+                  std::lock_guard<std::mutex> lk(s.m);
+                  auto it = s.patchedShaders.find(shader);
+                  if (it == s.patchedShaders.end()) return;
+                  original = it->second;
+              }
+              GLint ok = 1;
+              s.gl.getShaderiv(shader, kCompileStatus, &ok);
+              if (ok) return;
+
+              char log[512] = {0};
+              if (s.gl.getShaderInfoLog) s.gl.getShaderInfoLog(shader, (GLsizei)sizeof(log) - 1, nullptr, log);
+              LOGW("patched shader %u failed to compile, restoring original. %s", shader, log);
+              { std::lock_guard<std::mutex> lk(s.m); s.patchedShaders.erase(shader); }
+              const char* p = original.c_str();
+              const GLint n = (GLint)original.size();
+              origSource(shader, 1, &p, &n);
+              origCompile(shader);
+              s.compileFailed.fetch_add(1, std::memory_order_relaxed);
+              flushStatus();
+          }
+
+          void onAttach(GLuint program, GLuint shader) {
+              State& s = S();
+              std::lock_guard<std::mutex> lk(s.m);
+              auto& v = s.attached[program];
+              for (GLuint x : v) if (x == shader) return;
+              v.push_back(shader);
+          }
+
+          void onLink(GLuint program) {
+              State& s = S();
+              if (program >= kMaxPrograms) return;
+
+              bool patched = false;
+              {
+                  std::lock_guard<std::mutex> lk(s.m);
+                  auto it = s.attached.find(program);
+                  if (it != s.attached.end()) {
+                      for (GLuint sh : it->second)
+                          if (s.patchedShaders.count(sh)) { patched = true; break; }
+                      s.attached.erase(it); // consumed; program ids can be reused by the game
+                  }
+              }
+              if (!patched || !s.gl.getUniformLocation) {
+                  s.locPlusOne[program].store(0, std::memory_order_relaxed);
+                  return;
+              }
+              GLint ok = 0;
+              if (s.gl.getProgramiv) s.gl.getProgramiv(program, kLinkStatus, &ok);
+              if (!ok) { s.locPlusOne[program].store(0, std::memory_order_relaxed); return; }
+
+              const GLint loc = s.gl.getUniformLocation(program, "u_gg_time");
+              s.locPlusOne[program].store(loc >= 0 ? loc + 1 : 0, std::memory_order_relaxed);
+              if (loc >= 0) {
+                  s.programsPatched.fetch_add(1, std::memory_order_relaxed);
+                  flushStatus();
+              }
+          }
+
+          inline void onUse(GLuint program) {
+              State& s = S();
+              if (program >= kMaxPrograms) return;
+              const int l = s.locPlusOne[program].load(std::memory_order_relaxed);
+              if (!l || !s.gl.uniform1f || !s.enabled.load(std::memory_order_relaxed)) return;
+              s.gl.uniform1f(l - 1, nowSeconds());
+              if (s.uniformSets.fetch_add(1, std::memory_order_relaxed) == 1000) flushStatus();
+          }
+
+          // ---- detours, one set per hook path (Tag) so each keeps its own "original" ---
+          struct Orig {
+              PFN_ShaderSource  shaderSource  = nullptr;
+              PFN_CompileShader compileShader = nullptr;
+              PFN_AttachShader  attachShader  = nullptr;
+              PFN_LinkProgram   linkProgram   = nullptr;
+              PFN_UseProgram    useProgram    = nullptr;
+          };
+
+          template <int Tag>
+          struct Detour {
+              static Orig o;
+              static void ShaderSource(GLuint sh, GLsizei n, const GLchar* const* str, const GLint* len) {
+                  if (t_depth) { o.shaderSource(sh, n, str, len); return; }
+                  Guard g;
+                  onShaderSource(o.shaderSource, sh, n, str, len);
+              }
+              static void CompileShader(GLuint sh) {
+                  if (t_depth) { o.compileShader(sh); return; }
+                  Guard g;
+                  onCompileShader(o.compileShader, o.shaderSource, sh);
+              }
+              static void AttachShader(GLuint p, GLuint sh) {
+                  o.attachShader(p, sh);
+                  if (!t_depth) onAttach(p, sh);
+              }
+              static void LinkProgram(GLuint p) {
+                  if (t_depth) { o.linkProgram(p); return; }
+                  Guard g;
+                  o.linkProgram(p);
+                  onLink(p);
+              }
+              static void UseProgram(GLuint p) {
+                  o.useProgram(p);
+                  if (!t_depth) onUse(p);
+              }
+          };
+          template <int Tag>
+          Orig Detour<Tag>::o{};
+
+          // Installs the 5 GL hooks for one path. `resolve(name)` returns the entry point to hook.
+          template <int Tag, typename Resolver>
+          int hookGlSet(Resolver resolve) {
+              using D = Detour<Tag>;
+              struct Item { const char* name; void* detour; void** orig; };
+              const Item items[] = {
+                  {"glShaderSource",  (void*)&D::ShaderSource,  (void**)&D::o.shaderSource},
+                  {"glCompileShader", (void*)&D::CompileShader, (void**)&D::o.compileShader},
+                  {"glAttachShader",  (void*)&D::AttachShader,  (void**)&D::o.attachShader},
+                  {"glLinkProgram",   (void*)&D::LinkProgram,   (void**)&D::o.linkProgram},
+                  {"glUseProgram",    (void*)&D::UseProgram,    (void**)&D::o.useProgram},
+              };
+              // All-or-nothing: every hook of a path is needed for it to be consistent.
+              void* targets[5] = {};
+              for (int i = 0; i < 5; ++i) {
+                  targets[i] = resolve(items[i].name);
+                  if (!targets[i]) { LOGW("path %d: %s not found", Tag, items[i].name); return 0; }
+              }
+              int ok = 0;
+              for (int i = 0; i < 5; ++i) {
+                  const int rc = pl::memory::hook(targets[i], items[i].detour, items[i].orig, pl::memory::HookPriority::Normal);
+                  if (rc == 0) ++ok;
+                  else LOGW("path %d: hook %s failed (%d)", Tag, items[i].name, rc);
+              }
+              return ok;
+          }
+
+          // Path 2: bgfx / the game fetch GL entry points through eglGetProcAddress. We hook that
+          // function and hand out our detours for the five functions we care about.
+          PFN_EglGetProcAddress g_eglGetProcAddressOrig = nullptr;
+
+          void* eglGetProcAddressDetour(const char* name) {
+              void* p = g_eglGetProcAddressOrig ? g_eglGetProcAddressOrig(name) : nullptr;
+              if (!p || !name || name[0] != 'g' || name[1] != 'l') return p;
+              using D = Detour<2>;
+              if (!std::strcmp(name, "glShaderSource"))  { D::o.shaderSource  = (PFN_ShaderSource)p;  return (void*)&D::ShaderSource; }
+              if (!std::strcmp(name, "glCompileShader")) { D::o.compileShader = (PFN_CompileShader)p; return (void*)&D::CompileShader; }
+              if (!std::strcmp(name, "glAttachShader"))  { D::o.attachShader  = (PFN_AttachShader)p;  return (void*)&D::AttachShader; }
+              if (!std::strcmp(name, "glLinkProgram"))   { D::o.linkProgram   = (PFN_LinkProgram)p;   return (void*)&D::LinkProgram; }
+              if (!std::strcmp(name, "glUseProgram"))    { D::o.useProgram    = (PFN_UseProgram)p;    return (void*)&D::UseProgram; }
+              return p;
+          }
+
+          void* openLib(const char* name) {
+              void* h = dlopen(name, RTLD_NOW | RTLD_NOLOAD);
+              return h ? h : dlopen(name, RTLD_NOW);
+          }
+
+          void* sym(void* lib, const char* name) { return lib ? dlsym(lib, name) : nullptr; }
+
+          } // namespace
+
+          void flushStatus() {
+              State& s = S();
+              if (s.dir.empty()) return;
+              char buf[1024];
+              std::snprintf(buf, sizeof(buf),
+                            "Grassier Grass status\n"
+                            "hooks installed: libGLESv3=%d libGLESv2=%d eglGetProcAddress=%d (5 = all ok)\n"
+                            "shaders seen: %u\nvertex shaders seen: %u\nterrain candidates: %u\n"
+                            "shaders patched: %u\ncompile failures (auto-restored): %u\n"
+                            "programs fed with time: %u\nuniform updates: %u\n",
+                            s.hookCount[0], s.hookCount[1], s.hookCount[2], s.shadersSeen.load(), s.vertexSeen.load(),
+                            s.candidates.load(), s.patched.load(), s.compileFailed.load(), s.programsPatched.load(),
+                            s.uniformSets.load());
+              writeFile(s.dir + "/status.txt", buf);
+          }
+
+          void setEnabled(bool enabled) { S().enabled.store(enabled, std::memory_order_relaxed); }
+
+          void installHooks() {
+              State& s = S();
+              if (s.installed) return;
+              s.installed = true;
+
+              s.dir = "/storage/emulated/0/Android/data/" + packageName() + "/files/grassier_grass";
+              mkdirs(s.dir);
+              if (fileExists(s.dir + "/disable")) {
+                  s.enabled.store(false);
+                  LOGI("'disable' file found in %s - mod stays inactive", s.dir.c_str());
+                  writeFile(s.dir + "/status.txt", "disabled by the 'disable' file\n");
+                  return;
+              }
+              LOGI("Grassier Grass starting, data dir: %s", s.dir.c_str());
+
+              void* gles3 = openLib("libGLESv3.so");
+              void* gles2 = openLib("libGLESv2.so");
+              void* egl   = openLib("libEGL.so");
+
+              PFN_EglGetProcAddress eglGPA = (PFN_EglGetProcAddress)sym(egl, "eglGetProcAddress");
+
+              // Un-hooked helpers we call ourselves.
+              auto helper = [&](const char* n) -> void* {
+                  void* p = sym(gles3, n);
+                  if (!p) p = sym(gles2, n);
+                  if (!p && eglGPA) p = eglGPA(n);
+                  return p;
+              };
+              s.gl.getShaderiv        = (PFN_GetShaderiv)helper("glGetShaderiv");
+              s.gl.getShaderInfoLog   = (PFN_GetShaderInfoLog)helper("glGetShaderInfoLog");
+              s.gl.getProgramiv       = (PFN_GetProgramiv)helper("glGetProgramiv");
+              s.gl.getUniformLocation = (PFN_GetUniformLocation)helper("glGetUniformLocation");
+              s.gl.uniform1f          = (PFN_Uniform1f)helper("glUniform1f");
+              if (!s.gl.uniform1f || !s.gl.getUniformLocation) {
+                  LOGW("could not resolve glUniform1f/glGetUniformLocation - effect cannot be animated");
+              }
+
+              // Path 0 / 1: direct exports (games that link GLES at build time).
+              if (gles3) s.hookCount[0] = hookGlSet<0>([&](const char* n) { return sym(gles3, n); });
+              if (gles2 && gles2 != gles3) {
+                  // skip if libGLESv2 resolves to the very same code as libGLESv3
+                  if (sym(gles2, "glUseProgram") != sym(gles3, "glUseProgram"))
+                      s.hookCount[1] = hookGlSet<1>([&](const char* n) { return sym(gles2, n); });
+              }
+
+              // Path 2: dynamic lookup through eglGetProcAddress (what bgfx does).
+              if (eglGPA) {
+                  g_eglGetProcAddressOrig = eglGPA;
+                  void* orig = nullptr;
+                  const int rc = pl::memory::hook((void*)eglGPA, (void*)&eglGetProcAddressDetour, &orig,
+                                                  pl::memory::HookPriority::Normal);
+                  if (rc == 0) {
+                      if (orig) g_eglGetProcAddressOrig = (PFN_EglGetProcAddress)orig;
+                      s.hookCount[2] = 5; // the 5 functions are swapped lazily when the game asks for them
+                  } else {
+                      LOGW("hooking eglGetProcAddress failed (%d)", rc);
+                  }
+              }
+
+              LOGI("hooks: v3=%d v2=%d egl=%d", s.hookCount[0], s.hookCount[1], s.hookCount[2]);
+              flushStatus();
+          }
+
+          } // namespace gg
+          GG_EOF_6
+
+      - name: Write src/Mod.cpp
+        run: |
+          mkdir -p "$(dirname 'src/Mod.cpp')"
+          cat > 'src/Mod.cpp' <<'GG_EOF_7'
+          // Grassier Grass for LeviLauncher (Android, armeabi-v7a)
+          // Lifecycle glue only - the work happens in GlHooks.cpp / ShaderPatch.cpp.
+          #include "GlHooks.hpp"
+
+          #include <pl/Mod.hpp>
+
+          class GrassierGrassMod {
+          public:
+              static GrassierGrassMod& getInstance() {
+                  static GrassierGrassMod instance;
+                  return instance;
+              }
+
+              bool load() { return true; }
+
+              bool enable() {
+                  gg::setEnabled(true);
+                  gg::installHooks();
+                  return true; // never block game start-up because of a cosmetic mod
+              }
+
+              bool disable() {
+                  gg::setEnabled(false); // detours become pass-through
+                  gg::flushStatus();
+                  return true;
+              }
+
+              bool unload() { return true; }
+
+          private:
+              GrassierGrassMod() = default;
+          };
+
+          PL_REGISTER_MOD(GrassierGrassMod, GrassierGrassMod::getInstance());
+          GG_EOF_7
+
+      - name: Fetch Preloader SDK (headers)
+        env:
+          SDK_REF: ${{ github.event.inputs.sdk_ref }}
+        run: |
+          refs=()
+          [ -n "$SDK_REF" ] && refs+=("$SDK_REF")
+          refs+=(v0.2.2 0.2.2 __default__)
+          ok=0
+          for ref in "${refs[@]}"; do
+            rm -rf sdk
+            if [ "$ref" = "__default__" ]; then
+              git clone --depth 1 https://github.com/LiteLDev/preloader-android sdk && ok=1
+            else
+              git clone --depth 1 --branch "$ref" https://github.com/LiteLDev/preloader-android sdk 2>/dev/null && ok=1
+            fi
+            if [ "$ok" = 1 ]; then echo "SDK ref used: $ref"; break; fi
+          done
+          [ "$ok" = 1 ] || { echo "Could not fetch preloader-android"; exit 1; }
+          ls sdk/include/pl
+
+      - name: Locate Android NDK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}}"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK"
+
+      - name: Configure (armeabi-v7a, Release)
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPRELOADER_SDK="$PWD/sdk"
+
+      - name: Build
+        run: cmake --build build --target grassier_grass -j"$(nproc)"
+
+      - name: Check the result is really 32-bit ARM
+        run: |
+          SO=build/libgrassier_grass.so
+          file "$SO"
+          R="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$R" -h "$SO" | grep -E "Class|Machine"
+          "$R" -d "$SO" | grep NEEDED
+
+      - name: Package .mcmod
+        run: |
+          mkdir -p dist/pkg
+          cp build/libgrassier_grass.so dist/pkg/
+          cp manifest.json dist/pkg/
+          ( cd dist/pkg && zip -q -9 ../GrassierGrass-armeabi-v7a.mcmod manifest.json libgrassier_grass.so )
+          cp build/libgrassier_grass.so dist/
+          rm -rf dist/pkg
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GrassierGrass-armeabi-v7a
+          path: |
+            dist/GrassierGrass-armeabi-v7a.mcmod
+            dist/libgrassier_grass.so
