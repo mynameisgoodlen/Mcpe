@@ -1,4 +1,4 @@
-name: Build Grassier Grass (ARMv7)
+name: Build Grassier Grass (ARMv7 - coordinate fix)
 
 on:
   workflow_dispatch:
@@ -79,7 +79,7 @@ jobs:
           set(MOD_ID "grassier_grass")
           set(MOD_NAME "Grassier Grass")
           set(MOD_AUTHOR "Grassier Grass ARMv7")
-          set(MOD_VERSION "0.1.0-dev")
+          set(MOD_VERSION "0.1.1-coordinate-fix")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
 
@@ -204,13 +204,17 @@ jobs:
 
           struct VertexCapture {
               BlockPosRaw blockPos{};
-              UvCandidate candidates[32]{};
+              UvCandidate candidates[64]{};
               std::uint32_t count{};
               bool active{};
           };
 
           thread_local VertexCapture g_vertexCapture;
           std::atomic_bool g_enabled{false};
+          std::atomic<std::uint32_t> g_blockHookCalls{0};
+          std::atomic<std::uint32_t> g_grassBlocksMatched{0};
+          std::atomic<std::uint32_t> g_tuftsAdded{0};
+          pl::log::Logger* g_logger{};
           std::uintptr_t g_gameBase{};
           pl::memory::HookHandle g_blockHook;
           pl::memory::HookHandle g_vertexHook;
@@ -315,7 +319,10 @@ jobs:
               if (!blockType) return false;
 
               const auto* description = reinterpret_cast<const std::string*>(blockType);
-              return *description == "tile.grass.name";
+              return *description == "tile.grass.name" ||
+                     *description == "tile.grass_block.name" ||
+                     *description == "minecraft:grass_block" ||
+                     *description == "minecraft:grass";
           }
 
           bool selectTopFaceUv(const VertexCapture& capture, UvRect& uv,
@@ -441,6 +448,12 @@ jobs:
                   {centerX + leanX + widthX * tipHalfW + depthX * tipHalfD,
                    baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW + depthZ * tipHalfD},
                   {centerX + leanX - widthX * tipHalfW + depthX * tipHalfD,
+                   baseY + bladeHeight, centerZ + leanZ - widthZ * tipHalfW - depthZ * tipHalfD},
+                  {centerX + leanX + widthX * tipHalfW - depthX * tipHalfD,
+                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW - depthZ * tipHalfD},
+                  {centerX + leanX + widthX * tipHalfW + depthX * tipHalfD,
+                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW + depthZ * tipHalfD},
+                  {centerX + leanX - widthX * tipHalfW + depthX * tipHalfD,
                    baseY + bladeHeight, centerZ + leanZ - widthZ * tipHalfW + depthZ * tipHalfD},
               };
 
@@ -449,7 +462,7 @@ jobs:
               const std::uint32_t baseIndex = *countPtr;
               const float uMid = (uv.u0 + uv.u1) * 0.5f;
               const float bladeU[8] = {uv.u0, uv.u1, uv.u1, uv.u0,
-                                                                     uMid, uMid, uMid, uMid};
+                                       uMid, uMid, uMid, uMid};
               const float bladeV[8] = {uv.v1, uv.v1, uv.v1, uv.v1,
                                        uv.v0, uv.v0, uv.v0, uv.v0};
               for (std::uint32_t i = 0; i < 8; ++i) {
@@ -457,7 +470,8 @@ jobs:
                   setVertex(tessellator, vertices[i], bladeU[i], bladeV[i], brightness);
               }
 
-              // Four independently indexed sides make each blade a tapered 3D prism.
+              // Four independently indexed sides make each blade a tapered 3D prism,
+              // not a replacement texture or a single crossed sprite.
               g_tessellatorQuad(tessellator, baseIndex + 0, baseIndex + 1, baseIndex + 5, baseIndex + 4);
               g_tessellatorQuad(tessellator, baseIndex + 1, baseIndex + 2, baseIndex + 6, baseIndex + 5);
               g_tessellatorQuad(tessellator, baseIndex + 2, baseIndex + 3, baseIndex + 7, baseIndex + 6);
@@ -471,7 +485,13 @@ jobs:
                   tessBytes + kTessellatorNextColorOffset);
               const std::uint8_t savedNextColorSet = *(tessBytes + kTessellatorNextColorSetOffset);
 
+              // Keep the tuft inside the block footprint. Per-block deterministic
+              // placement avoids flicker when the same chunk is rebuilt.
               constexpr std::uint32_t kBladeCount = 5;
+              // A slow wind field gives each block a coherent bend direction, with a
+              // small position-dependent phase so adjacent tufts do not look identical.
+              // The phase is sampled during terrain rebuilds; it never changes game GL
+              // state or forces expensive chunk rebuilds.
               const auto ticks = static_cast<std::uint32_t>(
                   std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now().time_since_epoch()).count() / 900u);
@@ -479,7 +499,6 @@ jobs:
                   + static_cast<float>((positionHash(blockPos, 0x71u) >> 8) & 0xFFFFu) * 0.00017f;
               const float windX = std::sin(windPhase) * 0.035f;
               const float windZ = std::cos(windPhase * 0.83f) * 0.025f;
-
               for (std::uint32_t i = 0; i < kBladeCount; ++i) {
                   const std::uint32_t h = positionHash(blockPos, i);
                   const float rx = static_cast<float>((h >> 2) & 0xFFu) / 255.0f - 0.5f;
@@ -492,6 +511,8 @@ jobs:
                            uv, height, width, rx * lean + windX, rz * lean + windZ);
               }
 
+              // Preserve the game's pending vertex color, rather than leaking the
+              // grass tint into the next block written to this Tessellator.
               *reinterpret_cast<std::uint32_t*>(tessBytes + kTessellatorNextColorOffset) = savedNextColor;
               *(tessBytes + kTessellatorNextColorSetOffset) = savedNextColorSet;
           }
@@ -501,13 +522,11 @@ jobs:
               if (!original) return;
 
               auto& capture = g_vertexCapture;
-              if (capture.active && position && capture.count < 32) {
-                  const float expectedWorldTop = static_cast<float>(capture.blockPos.y) + 1.0f;
-                  const bool atWorldTop = std::fabs(position->y - expectedWorldTop) < 0.002f;
-                  const bool atLocalTop = std::fabs(position->y - 1.0f) < 0.002f;
-                  if (atWorldTop || atLocalTop) {
-                      capture.candidates[capture.count++] = {position->x, position->y, position->z, u, v};
-                  }
+              // Capture every vertex emitted while this block is tessellated. Do not
+              // assume a world-space or block-local Y origin; chunk meshes can use
+              // chunk-relative coordinates. The top face is identified geometrically.
+              if (capture.active && position && capture.count < 64) {
+                  capture.candidates[capture.count++] = {position->x, position->y, position->z, u, v};
               }
               original(tessellator, position, u, v);
           }
@@ -518,8 +537,19 @@ jobs:
               auto original = g_originalTessellateInWorld;
               if (!original) return false;
 
+              const auto hookCall = g_blockHookCalls.fetch_add(1, std::memory_order_relaxed);
+              if (hookCall == 0 && g_logger) {
+                  g_logger->info("Grassier Grass: BlockTessellator hook is receiving calls");
+              }
+
               if (!g_enabled.load(std::memory_order_relaxed) || !position || !isGrassBlock(block)) {
                   return original(blockTessellator, tessellator, block, position, useCache);
+              }
+
+              const auto grassCall = g_grassBlocksMatched.fetch_add(1, std::memory_order_relaxed);
+              if (grassCall < 3 && g_logger) {
+                  g_logger->info("Grassier Grass: grass block matched at {},{},{}",
+                                 position->x, position->y, position->z);
               }
 
               VertexCapture previous = g_vertexCapture;
@@ -530,24 +560,19 @@ jobs:
               const bool rendered = original(blockTessellator, tessellator, block, position, useCache);
               g_vertexCapture.active = false;
 
-              if (rendered) {
-                  UvRect uv{};
-                  float centerX = 0.0f;
-                  float centerZ = 0.0f;
-                  float topY = 0.0f;
-                  if (selectTopFaceUv(g_vertexCapture, uv, centerX, centerZ, topY)) {
-                      if (centerX >= -0.01f && centerX <= 1.01f &&
-                          std::fabs(centerX - (static_cast<float>(position->x) + 0.5f)) > 0.25f) {
-                          centerX += static_cast<float>(position->x);
-                      }
-                      if (centerZ >= -0.01f && centerZ <= 1.01f &&
-                          std::fabs(centerZ - (static_cast<float>(position->z) + 0.5f)) > 0.25f) {
-                          centerZ += static_cast<float>(position->z);
-                      }
-                      if (topY >= 0.99f && topY <= 1.01f && position->y != 0) {
-                          topY += static_cast<float>(position->y);
-                      }
-                      addGrassTuft(tessellator, *position, centerX, centerZ, topY, uv);
+              UvRect uv{};
+              float centerX = 0.0f;
+              float centerZ = 0.0f;
+              float topY = 0.0f;
+              if (selectTopFaceUv(g_vertexCapture, uv, centerX, centerZ, topY)) {
+                  // Preserve the exact coordinate space observed in the game's own
+                  // vertex stream. Adding BlockPos here mixes local and world
+                  // coordinates and can move the new blades away from the block.
+                  addGrassTuft(tessellator, *position, centerX, centerZ, topY, uv);
+                  const auto tuftCall = g_tuftsAdded.fetch_add(1, std::memory_order_relaxed);
+                  if (tuftCall < 3 && g_logger) {
+                      g_logger->info("Grassier Grass: inserted grass geometry at {},{},{}",
+                                     position->x, position->y, position->z);
                   }
               }
 
@@ -564,6 +589,7 @@ jobs:
 
               bool load(pl::mod::ModContext& context) {
                   mLogger = &context.logger();
+                  g_logger = mLogger;
                   mLogger->info("Grassier Grass loaded for Minecraft Bedrock 1.26.62.1 ARMv7");
                   return true;
               }
@@ -603,7 +629,10 @@ jobs:
                   }
 
                   g_enabled.store(true, std::memory_order_release);
-                  if (mLogger) mLogger->info("Grassier Grass hooks installed (ARMv7)");
+                  if (mLogger) {
+                      mLogger->info("Grassier Grass hooks installed (ARMv7), game base={:#x}",
+                                    static_cast<std::uint32_t>(g_gameBase));
+                  }
                   return true;
               }
 
@@ -613,7 +642,12 @@ jobs:
                   g_vertexHook.reset();
                   g_originalTessellateInWorld = nullptr;
                   g_originalVertexUv = nullptr;
-                  if (mLogger) mLogger->info("Grassier Grass hooks removed");
+                  if (mLogger) mLogger->info(
+                      "Grassier Grass hooks removed; blockCalls={} grassBlocks={} tufts={}",
+                      g_blockHookCalls.load(std::memory_order_relaxed),
+                      g_grassBlocksMatched.load(std::memory_order_relaxed),
+                      g_tuftsAdded.load(std::memory_order_relaxed));
+                  g_logger = nullptr;
                   return true;
               }
 
