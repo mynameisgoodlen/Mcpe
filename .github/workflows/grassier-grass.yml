@@ -1,4 +1,4 @@
-name: Build Grassier Grass (ARMv7 - coordinate fix)
+name: Build Grassier Grass (ARMv7)
 
 on:
   workflow_dispatch:
@@ -79,7 +79,7 @@ jobs:
           set(MOD_ID "grassier_grass")
           set(MOD_NAME "Grassier Grass")
           set(MOD_AUTHOR "Grassier Grass ARMv7")
-          set(MOD_VERSION "0.1.1-coordinate-fix")
+          set(MOD_VERSION "0.1.2-armv7-tessellator-layout-fix")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
 
@@ -170,10 +170,11 @@ jobs:
           constexpr std::uintptr_t kTessellatorVertexUv = 0x06B3786C;
           constexpr std::uintptr_t kTessellatorColor = 0x06B368FC;
           constexpr std::uintptr_t kTessellatorQuad = 0x06B37C5E;
-          constexpr std::size_t kBlockTypeOffset = 0x34;
-          constexpr std::size_t kTessellatorNextColorOffset = 0x110;
-          constexpr std::size_t kTessellatorNextColorSetOffset = 0x114;
-          constexpr std::size_t kTessellatorVertexCountOffset = 0x1C8;
+          constexpr std::size_t kBlockTypeOffset = 0x68;
+          constexpr std::size_t kBlockTypeDescriptionOffset = 0x08;
+          constexpr std::size_t kTessellatorNextColorOffset = 0x1B0;
+          constexpr std::size_t kTessellatorNextColorSize = 8;
+          constexpr std::size_t kTessellatorVertexCountOffset = 0x298;
 
           struct BlockPosRaw {
               std::int32_t x;
@@ -204,17 +205,13 @@ jobs:
 
           struct VertexCapture {
               BlockPosRaw blockPos{};
-              UvCandidate candidates[64]{};
+              UvCandidate candidates[32]{};
               std::uint32_t count{};
               bool active{};
           };
 
           thread_local VertexCapture g_vertexCapture;
           std::atomic_bool g_enabled{false};
-          std::atomic<std::uint32_t> g_blockHookCalls{0};
-          std::atomic<std::uint32_t> g_grassBlocksMatched{0};
-          std::atomic<std::uint32_t> g_tuftsAdded{0};
-          pl::log::Logger* g_logger{};
           std::uintptr_t g_gameBase{};
           pl::memory::HookHandle g_blockHook;
           pl::memory::HookHandle g_vertexHook;
@@ -312,13 +309,14 @@ jobs:
           bool isGrassBlock(const void* rawBlock) {
               if (!rawBlock) return false;
 
-              // ARMv7 Block::mBlockType is at +0x34. BlockType::mDescriptionId is its
-              // first member; this target uses the same 32-bit libc++ ABI as the mod.
+              // Block::mBlockType and BlockType::mDescriptionId offsets for
+              // the ARMv7 layout used by this build.
               const std::uintptr_t blockType = *reinterpret_cast<const std::uintptr_t*>(
                   static_cast<const std::uint8_t*>(rawBlock) + kBlockTypeOffset);
               if (!blockType) return false;
 
-              const auto* description = reinterpret_cast<const std::string*>(blockType);
+              const auto* description = reinterpret_cast<const std::string*>(
+                  blockType + kBlockTypeDescriptionOffset);
               return *description == "tile.grass.name" ||
                      *description == "tile.grass_block.name" ||
                      *description == "minecraft:grass_block" ||
@@ -355,10 +353,7 @@ jobs:
                       maxU = std::max(maxU, p.u);
                       minV = std::min(minV, p.v);
                       maxV = std::max(maxV, p.v);
-                      sumY += p.y;
-                  }
-
-                  const float spanX = maxX - minX;
+                      sumY += p.y;                  const float spanX = maxX - minX;
                   const float spanZ = maxZ - minZ;
                   const float score = std::fabs(spanX - 1.0f) + std::fabs(spanZ - 1.0f);
                   std::uint32_t cornerMask = 0;
@@ -377,12 +372,19 @@ jobs:
                       cornerMask |= (1u << corner);
                   }
 
-                  if (cornersValid && cornerMask == 0x0Fu &&
+                  const float faceY = sumY * 0.25f;
+                  const bool validHorizontalFace =
+                      cornersValid && cornerMask == 0x0Fu &&
                       spanX > 0.95f && spanX < 1.05f &&
                       spanZ > 0.95f && spanZ < 1.05f &&
                       maxY - minY < 0.002f && maxU > minU && maxV > minV &&
                       minU >= 0.0f && maxU <= 1.0f &&
-                      minV >= 0.0f && maxV <= 1.0f && score < bestScore) {
+                      minV >= 0.0f && maxV <= 1.0f;
+                  const bool higherFace = !found || faceY > outTopY + 0.001f;
+                  const bool sameHeightBetter =
+                      found && std::fabs(faceY - outTopY) <= 0.001f &&
+                      score < bestScore;
+                  if (validHorizontalFace && (higherFace || sameHeightBetter)) {
                       bestScore = score;
                       uv.u0 = minU;
                       uv.u1 = maxU;
@@ -390,7 +392,7 @@ jobs:
                       uv.v1 = maxV;
                       outX = (minX + maxX) * 0.5f;
                       outZ = (minZ + maxZ) * 0.5f;
-                      outTopY = sumY * 0.25f;
+                      outTopY = faceY;
                       found = true;
                   }
               }
@@ -433,38 +435,24 @@ jobs:
               const float tipHalfD = halfD * 0.36f;
 
               Vec3Raw vertices[8] = {
-                  {centerX - widthX * halfW - depthX * halfD,
-                   baseY + 0.003f,
+                  {centerX - widthX * halfW - depthX * halfD, baseY + 0.003f,
                    centerZ - widthZ * halfW - depthZ * halfD},
-
-                  {centerX + widthX * halfW - depthX * halfD,
-                   baseY + 0.003f,
+                  {centerX + widthX * halfW - depthX * halfD, baseY + 0.003f,
                    centerZ + widthZ * halfW - depthZ * halfD},
-
-                  {centerX + widthX * halfW + depthX * halfD,
-                   baseY + 0.003f,
+                  {centerX + widthX * halfW + depthX * halfD, baseY + 0.003f,
                    centerZ + widthZ * halfW + depthZ * halfD},
-
-                  {centerX - widthX * halfW + depthX * halfD,
-                   baseY + 0.003f,
+                  {centerX - widthX * halfW + depthX * halfD, baseY + 0.003f,
                    centerZ - widthZ * halfW + depthZ * halfD},
-
                   {centerX + leanX - widthX * tipHalfW - depthX * tipHalfD,
-                   baseY + bladeHeight,
-                   centerZ + leanZ - widthZ * tipHalfW - depthZ * tipHalfD},
-
+                   baseY + bladeHeight, centerZ + leanZ - widthZ * tipHalfW - depthZ * tipHalfD},
                   {centerX + leanX + widthX * tipHalfW - depthX * tipHalfD,
-                   baseY + bladeHeight,
-                   centerZ + leanZ + widthZ * tipHalfW - depthZ * tipHalfD},
-
+                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW - depthZ * tipHalfD},
                   {centerX + leanX + widthX * tipHalfW + depthX * tipHalfD,
-                   baseY + bladeHeight,
-                   centerZ + leanZ + widthZ * tipHalfW + depthZ * tipHalfD},
-
+                   baseY + bladeHeight, centerZ + leanZ + widthZ * tipHalfW + depthZ * tipHalfD},
                   {centerX + leanX - widthX * tipHalfW + depthX * tipHalfD,
-                   baseY + bladeHeight,
-                   centerZ + leanZ - widthZ * tipHalfW + depthZ * tipHalfD},
+                   baseY + bladeHeight, centerZ + leanZ - widthZ * tipHalfW + depthZ * tipHalfD},
               };
+
               auto* countPtr = reinterpret_cast<std::uint32_t*>(
                   static_cast<std::uint8_t*>(tessellator) + kTessellatorVertexCountOffset);
               const std::uint32_t baseIndex = *countPtr;
@@ -489,9 +477,10 @@ jobs:
           void addGrassTuft(void* tessellator, const BlockPosRaw& blockPos,
                             float centerX, float centerZ, float topY, const UvRect& uv) {
               auto* tessBytes = static_cast<std::uint8_t*>(tessellator);
-              const std::uint32_t savedNextColor = *reinterpret_cast<std::uint32_t*>(
-                  tessBytes + kTessellatorNextColorOffset);
-              const std::uint8_t savedNextColorSet = *(tessBytes + kTessellatorNextColorSetOffset);
+              std::array<std::uint8_t, kTessellatorNextColorSize> savedNextColor{};
+              std::memcpy(savedNextColor.data(),
+                          tessBytes + kTessellatorNextColorOffset,
+                          savedNextColor.size());
 
               // Keep the tuft inside the block footprint. Per-block deterministic
               // placement avoids flicker when the same chunk is rebuilt.
@@ -521,8 +510,8 @@ jobs:
 
               // Preserve the game's pending vertex color, rather than leaking the
               // grass tint into the next block written to this Tessellator.
-              *reinterpret_cast<std::uint32_t*>(tessBytes + kTessellatorNextColorOffset) = savedNextColor;
-              *(tessBytes + kTessellatorNextColorSetOffset) = savedNextColorSet;
+              std::memcpy(tessBytes + kTessellatorNextColorOffset,
+                          savedNextColor.data(), savedNextColor.size());
           }
 
           void vertexUvDetour(void* tessellator, const Vec3Raw* position, float u, float v) {
@@ -530,11 +519,13 @@ jobs:
               if (!original) return;
 
               auto& capture = g_vertexCapture;
-              // Capture every vertex emitted while this block is tessellated. Do not
-              // assume a world-space or block-local Y origin; chunk meshes can use
-              // chunk-relative coordinates. The top face is identified geometrically.
-              if (capture.active && position && capture.count < 64) {
-                  capture.candidates[capture.count++] = {position->x, position->y, position->z, u, v};
+              if (capture.active && position && capture.count < 32) {
+                  const float expectedWorldTop = static_cast<float>(capture.blockPos.y) + 1.0f;
+                  const bool atWorldTop = std::fabs(position->y - expectedWorldTop) < 0.002f;
+                  const bool atLocalTop = std::fabs(position->y - 1.0f) < 0.002f;
+                  if (atWorldTop || atLocalTop) {
+                      capture.candidates[capture.count++] = {position->x, position->y, position->z, u, v};
+                  }
               }
               original(tessellator, position, u, v);
           }
@@ -545,19 +536,8 @@ jobs:
               auto original = g_originalTessellateInWorld;
               if (!original) return false;
 
-              const auto hookCall = g_blockHookCalls.fetch_add(1, std::memory_order_relaxed);
-              if (hookCall == 0 && g_logger) {
-                  g_logger->info("Grassier Grass: BlockTessellator hook is receiving calls");
-              }
-
               if (!g_enabled.load(std::memory_order_relaxed) || !position || !isGrassBlock(block)) {
                   return original(blockTessellator, tessellator, block, position, useCache);
-              }
-
-              const auto grassCall = g_grassBlocksMatched.fetch_add(1, std::memory_order_relaxed);
-              if (grassCall < 3 && g_logger) {
-                  g_logger->info("Grassier Grass: grass block matched at {},{},{}",
-                                 position->x, position->y, position->z);
               }
 
               VertexCapture previous = g_vertexCapture;
@@ -568,19 +548,26 @@ jobs:
               const bool rendered = original(blockTessellator, tessellator, block, position, useCache);
               g_vertexCapture.active = false;
 
-              UvRect uv{};
-              float centerX = 0.0f;
-              float centerZ = 0.0f;
-              float topY = 0.0f;
-              if (selectTopFaceUv(g_vertexCapture, uv, centerX, centerZ, topY)) {
-                  // Preserve the exact coordinate space observed in the game's own
-                  // vertex stream. Adding BlockPos here mixes local and world
-                  // coordinates and can move the new blades away from the block.
-                  addGrassTuft(tessellator, *position, centerX, centerZ, topY, uv);
-                  const auto tuftCall = g_tuftsAdded.fetch_add(1, std::memory_order_relaxed);
-                  if (tuftCall < 3 && g_logger) {
-                      g_logger->info("Grassier Grass: inserted grass geometry at {},{},{}",
-                                     position->x, position->y, position->z);
+              if (rendered) {
+                  UvRect uv{};
+                  float centerX = 0.0f;
+                  float centerZ = 0.0f;
+                  float topY = 0.0f;
+                  if (selectTopFaceUv(g_vertexCapture, uv, centerX, centerZ, topY)) {
+                      // Tessellator coordinates may be block-local on cached paths.
+                      // Translate only values that clearly belong to local [0,1] space.
+                      if (centerX >= -0.01f && centerX <= 1.01f &&
+                          std::fabs(centerX - (static_cast<float>(position->x) + 0.5f)) > 0.25f) {
+                          centerX += static_cast<float>(position->x);
+                      }
+                      if (centerZ >= -0.01f && centerZ <= 1.01f &&
+                          std::fabs(centerZ - (static_cast<float>(position->z) + 0.5f)) > 0.25f) {
+                          centerZ += static_cast<float>(position->z);
+                      }
+                      if (topY >= 0.99f && topY <= 1.01f && position->y != 0) {
+                          topY += static_cast<float>(position->y);
+                      }
+                      addGrassTuft(tessellator, *position, centerX, centerZ, topY, uv);
                   }
               }
 
@@ -597,15 +584,14 @@ jobs:
 
               bool load(pl::mod::ModContext& context) {
                   mLogger = &context.logger();
-                  g_logger = mLogger;
-                  mLogger->info("Grassier Grass loaded for Minecraft Bedrock 1.26.62.1 ARMv7");
+                  mLogger->info("Grassier Grass ARMv7 loaded for Bedrock 1.26.62.1");
                   return true;
               }
 
               bool enable() {
-                  if (g_enabled.load(std::memory_order_acquire)) return true;
+                  if (g_blockHook.installed() && g_vertexHook.installed()) return true;
                   if (!resolveGameBase()) {
-                      logError("Target Minecraft library/build ID or function signatures did not match");
+                      logError("libminecraftpe.so or the expected ARMv7 function prologue was not found");
                       return false;
                   }
 
@@ -637,10 +623,7 @@ jobs:
                   }
 
                   g_enabled.store(true, std::memory_order_release);
-                  if (mLogger) {
-                      mLogger->info("Grassier Grass hooks installed (ARMv7), game base={:#x}",
-                                    static_cast<std::uint32_t>(g_gameBase));
-                  }
+                  if (mLogger) mLogger->info("Grassier Grass hooks installed (ARMv7)");
                   return true;
               }
 
@@ -650,12 +633,7 @@ jobs:
                   g_vertexHook.reset();
                   g_originalTessellateInWorld = nullptr;
                   g_originalVertexUv = nullptr;
-                  if (mLogger) mLogger->info(
-                      "Grassier Grass hooks removed; blockCalls={} grassBlocks={} tufts={}",
-                      g_blockHookCalls.load(std::memory_order_relaxed),
-                      g_grassBlocksMatched.load(std::memory_order_relaxed),
-                      g_tuftsAdded.load(std::memory_order_relaxed));
-                  g_logger = nullptr;
+                  if (mLogger) mLogger->info("Grassier Grass hooks removed");
                   return true;
               }
 
