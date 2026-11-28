@@ -99,7 +99,9 @@ jobs:
           target_compile_options(${MOD_LIBRARY_NAME} PRIVATE
               -fvisibility=hidden -fvisibility-inlines-hidden -Wall -Wextra
           )
-          target_link_options(${MOD_LIBRARY_NAME} PRIVATE "-Wl,-z,max-page-size=16384")
+          # libc++ is linked STATICALLY and kept private to this .so. The game's own libc++_shared.so is older than the NDK's
+          # headers (it lacks e.g. std::__ndk1::__hash_memory), so depending on it makes dlopen fail at load time.
+          target_link_options(${MOD_LIBRARY_NAME} PRIVATE "-Wl,-z,max-page-size=16384" "-Wl,--exclude-libs,ALL")
 
           find_library(ANDROID_LOG_LIB log REQUIRED)
 
@@ -1893,7 +1895,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_ROOT/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=armeabi-v7a \
             -DANDROID_PLATFORM=android-28 \
-            -DANDROID_STL=c++_shared \
+            -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
             -DPRELOADER_SDK_DIR="$GITHUB_WORKSPACE/sdk"
 
@@ -1924,6 +1926,11 @@ jobs:
           grep -q "ARM" build/elf-header.txt
           "$RE/llvm-readelf" -d "$SO" | tee build/elf-dynamic.txt | grep NEEDED
           grep -q "libpreloader.so" build/elf-dynamic.txt
+          if grep -q "libc++_shared" build/elf-dynamic.txt; then echo "ERROR: depends on libc++_shared.so (the game's copy is older)"; exit 1; fi
+          # Nothing from libc++ may be left for the dynamic loader to find at runtime.
+          "$RE/llvm-nm" -D -u "$SO" | awk '{print $NF}' > build/undefined.txt
+          if grep -E '^_ZN(K)?St6__ndk1|^_ZNSt3__1|^_ZSt|^_ZNSt' build/undefined.txt; then echo "ERROR: unresolved libc++ symbols above"; exit 1; fi
+          echo "undefined symbols (should only be libc/libdl/liblog/libpreloader):"; sed 's/^/  /' build/undefined.txt | head -80
           "$RE/llvm-nm" -D --defined-only "$SO" | grep PLGetModRegistration
           "$RE/llvm-nm" -D -u "$SO" | grep -E "_ZN2pl" | head -20
           ls -l "$PKG" "$SO"
@@ -1936,6 +1943,7 @@ jobs:
             build/patcher_test.log
             build/zip-listing.txt
             build/elf-dynamic.txt
+            build/undefined.txt
           if-no-files-found: error
 
       - name: Publish a GitHub Release
