@@ -433,12 +433,40 @@ jobs:
               const float tipHalfD = halfD * 0.36f;
 
               Vec3Raw vertices[8] = {
-                  {centerX - widthX * halfW - depthX * halfD, baseY + 0.003f,
+                  // Four bottom corners
+                  {centerX - widthX * halfW - depthX * halfD,
+                   baseY + 0.003f,
                    centerZ - widthZ * halfW - depthZ * halfD},
-                  {centerX + widthX * halfW - depthX * halfD, baseY + 0.003f,
+
+                  {centerX + widthX * halfW - depthX * halfD,
+                   baseY + 0.003f,
                    centerZ + widthZ * halfW - depthZ * halfD},
-                  {centerX + widthX * halfW + depthX * halfD, baseY + 0.003f,
+
+                  {centerX + widthX * halfW + depthX * halfD,
+                   baseY + 0.003f,
                    centerZ + widthZ * halfW + depthZ * halfD},
+
+                  {centerX - widthX * halfW + depthX * halfD,
+                   baseY + 0.003f,
+                   centerZ - widthZ * halfW + depthZ * halfD},
+
+                  // Four tapered top corners
+                  {centerX + leanX - widthX * tipHalfW - depthX * tipHalfD,
+                   baseY + bladeHeight,
+                   centerZ + leanZ - widthZ * tipHalfW - depthZ * tipHalfD},
+
+                  {centerX + leanX + widthX * tipHalfW - depthX * tipHalfD,
+                   baseY + bladeHeight,
+                   centerZ + leanZ + widthZ * tipHalfW - depthZ * tipHalfD},
+
+                  {centerX + leanX + widthX * tipHalfW + depthX * tipHalfD,
+                   baseY + bladeHeight,
+                   centerZ + leanZ + widthZ * tipHalfW + depthZ * tipHalfD},
+
+                  {centerX + leanX - widthX * tipHalfW + depthX * tipHalfD,
+                   baseY + bladeHeight,
+                   centerZ + leanZ - widthZ * tipHalfW + depthZ * tipHalfD},
+              };
                   {centerX - widthX * halfW + depthX * halfD, baseY + 0.003f,
                    centerZ - widthZ * halfW + depthZ * halfD},
                   {centerX + leanX - widthX * tipHalfW - depthX * tipHalfD,
