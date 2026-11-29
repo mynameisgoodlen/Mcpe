@@ -231,6 +231,7 @@ jobs:
               void *mGlesLibrary{};
 
               pl::memory::HookHandle mSwapBuffersHook;
+              pl::memory::HookHandle mEglGetProcAddressHook;
               pl::memory::HookHandle mCreateShaderHook;
               pl::memory::HookHandle mShaderSourceHook;
               pl::memory::HookHandle mDeleteShaderHook;
@@ -273,6 +274,8 @@ jobs:
           #include <unordered_map>
           #include <unordered_set>
           #include <vector>
+
+          #include <unistd.h>
 
           #include <pl/ModMenu.hpp>
           #include <pl/memory/Hook.hpp>
@@ -377,6 +380,31 @@ jobs:
           void *gOrigDeleteProgram = nullptr;
           void *gOrigDrawElements = nullptr;
           void *gOrigProgramBinary = nullptr;
+          void *gOrigEglGetProcAddress = nullptr;
+
+          // The game may fetch GL functions with eglGetProcAddress, which hands out the DRIVER's function (not the
+          // libGLESv3.so export we can hook). We therefore also wrap those pointers; these hold the driver's originals.
+          void *gEglCreateShader = nullptr;
+          void *gEglShaderSource = nullptr;
+          void *gEglDeleteShader = nullptr;
+          void *gEglAttachShader = nullptr;
+          void *gEglLinkProgram = nullptr;
+          void *gEglUseProgram = nullptr;
+          void *gEglDeleteProgram = nullptr;
+          void *gEglDrawElements = nullptr;
+          void *gEglProgramBinary = nullptr;
+
+          thread_local int tNested = 0; // >1 means a detour re-entered itself (egl pointer leads back into a hooked export)
+          struct NestGuard {
+              NestGuard() { ++tNested; }
+              ~NestGuard() { --tNested; }
+          };
+          void *selectOrig(void *viaEgl, void *viaHook) {
+              return (viaEgl && tNested <= 1) ? viaEgl : viaHook;
+          }
+
+          enum CallSlot { kCallShaderSource, kCallLink, kCallUse, kCallDraw, kCallSwap, kCallEglLookup, kCallSlots };
+          std::atomic<uint32_t> gCalls[kCallSlots];
 
           // GL calls we make ourselves (never hooked)
           CompileShaderFn gCompileShader = nullptr;
@@ -407,6 +435,21 @@ jobs:
           // ---------------------------------------------------------------------------
           // Diagnostics files: shader-index.txt, <kind>_<hash>.glsl, fallbacks.txt
           // ---------------------------------------------------------------------------
+          // grassier-log.txt: a plain text log in a folder the user can open with a file manager.
+          std::atomic<uint32_t> gDiagLines{0};
+          std::chrono::steady_clock::time_point gDiagStart = std::chrono::steady_clock::now();
+
+          void diag(const std::string &line) {
+              if (gDiagLines.fetch_add(1, std::memory_order_relaxed) > 4000) return;
+              std::lock_guard<std::mutex> lock(gIoMutex);
+              if (gDumpDir.empty()) return;
+              const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - gDiagStart).count();
+              char stamp[32];
+              std::snprintf(stamp, sizeof(stamp), "[%8.2f] ", t);
+              std::ofstream f(gDumpDir / "grassier-log.txt", std::ios::app | std::ios::binary);
+              if (f) f << stamp << line << "\n";
+          }
+
           void appendLine(const char *fileName, const std::string &line) {
               if (gDumpDir.empty()) return;
               std::ofstream f(gDumpDir / fileName, std::ios::app | std::ios::binary);
@@ -467,7 +510,7 @@ jobs:
           void setSourceAndCompile(GLuint shader, const std::string &text) {
               const GLchar *p = text.c_str();
               const GLint l = static_cast<GLint>(text.size());
-              if (auto src = fn<ShaderSourceFn>(gOrigShaderSource)) src(shader, 1, &p, &l);
+              if (auto src = fn<ShaderSourceFn>(selectOrig(gEglShaderSource, gOrigShaderSource))) src(shader, 1, &p, &l);
               if (gCompileShader) gCompileShader(shader);
           }
 
@@ -503,14 +546,65 @@ jobs:
           // ---------------------------------------------------------------------------
           // Detours
           // ---------------------------------------------------------------------------
+          using EglGetProcAddressFn = void *(*)(const char *);
+
+          GLuint createShaderDetour(GLenum type);
+          void shaderSourceDetour(GLuint shader, GLsizei count, const GLchar *const *strings, const GLint *lengths);
+          void deleteShaderDetour(GLuint shader);
+          void attachShaderDetour(GLuint program, GLuint shader);
+          void linkProgramDetour(GLuint program);
+          void useProgramDetour(GLuint program);
+          void deleteProgramDetour(GLuint program);
+          void programBinaryDetour(GLuint program, GLenum format, const void *binary, GLsizei length);
+          void drawElementsDetour(GLenum mode, GLsizei count, GLenum type, const void *indices);
+
+          void *eglGetProcAddressDetour(const char *name) {
+              NestGuard nestGuard;
+              const auto orig = fn<EglGetProcAddressFn>(gOrigEglGetProcAddress);
+              void *real = orig ? orig(name) : nullptr;
+              gCalls[kCallEglLookup].fetch_add(1, std::memory_order_relaxed);
+              if (!name || !real) return real;
+
+              struct Entry {
+                  const char *name;
+                  void **slot;
+                  void *detour;
+              };
+              const Entry table[] = {
+                  {"glCreateShader", &gEglCreateShader, reinterpret_cast<void *>(&createShaderDetour)},
+                  {"glShaderSource", &gEglShaderSource, reinterpret_cast<void *>(&shaderSourceDetour)},
+                  {"glDeleteShader", &gEglDeleteShader, reinterpret_cast<void *>(&deleteShaderDetour)},
+                  {"glAttachShader", &gEglAttachShader, reinterpret_cast<void *>(&attachShaderDetour)},
+                  {"glLinkProgram", &gEglLinkProgram, reinterpret_cast<void *>(&linkProgramDetour)},
+                  {"glUseProgram", &gEglUseProgram, reinterpret_cast<void *>(&useProgramDetour)},
+                  {"glDeleteProgram", &gEglDeleteProgram, reinterpret_cast<void *>(&deleteProgramDetour)},
+                  {"glDrawElements", &gEglDrawElements, reinterpret_cast<void *>(&drawElementsDetour)},
+                  {"glProgramBinary", &gEglProgramBinary, reinterpret_cast<void *>(&programBinaryDetour)},
+              };
+              if (name[0] != 'g' || name[1] != 'l') return real;
+              for (const Entry &e : table) {
+                  if (std::strcmp(name, e.name) != 0) continue;
+                  if (!*e.slot) {
+                      *e.slot = real;
+                      char buf[120];
+                      std::snprintf(buf, sizeof(buf), "eglGetProcAddress(%s): wrapped driver function %p", name, real);
+                      diag(buf);
+                  }
+                  return e.detour;
+              }
+              return real;
+          }
+
           EGLBoolean swapBuffersDetour(EGLDisplay display, EGLSurface surface) {
+              if (gCalls[kCallSwap].fetch_add(1, std::memory_order_relaxed) == 0) diag("first eglSwapBuffers call seen");
               GrassierGrassMod::instance().onPresent();
               const auto orig = fn<EglSwapBuffersFn>(gOrigSwapBuffers);
               return orig ? orig(display, surface) : kEglFalse;
           }
 
           GLuint createShaderDetour(GLenum type) {
-              const auto orig = fn<CreateShaderFn>(gOrigCreateShader);
+              NestGuard nestGuard;
+              const auto orig = fn<CreateShaderFn>(selectOrig(gEglCreateShader, gOrigCreateShader));
               if (!orig) return 0;
               const GLuint id = orig(type);
               if (id != 0 && (type == kVertexShader || type == kFragmentShader)) {
@@ -533,8 +627,10 @@ jobs:
           }
 
           void shaderSourceDetour(GLuint shader, GLsizei count, const GLchar *const *strings, const GLint *lengths) {
-              const auto orig = fn<ShaderSourceFn>(gOrigShaderSource);
+              NestGuard nestGuard;
+              const auto orig = fn<ShaderSourceFn>(selectOrig(gEglShaderSource, gOrigShaderSource));
               if (!orig) return;
+              if (gCalls[kCallShaderSource].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glShaderSource call seen");
               // The game's source always goes to the driver untouched here. Patching is decided at link time, when the
               // vertex and fragment shader that belong together are known.
               orig(shader, count, strings, lengths);
@@ -586,14 +682,16 @@ jobs:
           }
 
           void deleteShaderDetour(GLuint shader) {
-              const auto orig = fn<DeleteShaderFn>(gOrigDeleteShader);
+              NestGuard nestGuard;
+              const auto orig = fn<DeleteShaderFn>(selectOrig(gEglDeleteShader, gOrigDeleteShader));
               if (orig) orig(shader);
               std::lock_guard<std::mutex> lock(gMutex);
               gShaders.erase(shader);
           }
 
           void attachShaderDetour(GLuint program, GLuint shader) {
-              const auto orig = fn<AttachShaderFn>(gOrigAttachShader);
+              NestGuard nestGuard;
+              const auto orig = fn<AttachShaderFn>(selectOrig(gEglAttachShader, gOrigAttachShader));
               if (orig) orig(program, shader);
               std::lock_guard<std::mutex> lock(gMutex);
               if (gShaders.find(shader) != gShaders.end()) {
@@ -610,9 +708,11 @@ jobs:
           }
 
           void linkProgramDetour(GLuint program) {
-              const auto orig = fn<LinkProgramFn>(gOrigLinkProgram);
+              NestGuard nestGuard;
+              const auto orig = fn<LinkProgramFn>(selectOrig(gEglLinkProgram, gOrigLinkProgram));
               if (!orig) return;
 
+              if (gCalls[kCallLink].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glLinkProgram call seen");
               std::unique_lock<std::mutex> lock(gMutex);
               GLuint vsId = 0, fsId = 0;
               ShaderRec *vs = nullptr;
@@ -696,9 +796,11 @@ jobs:
           }
 
           void useProgramDetour(GLuint program) {
-              const auto orig = fn<UseProgramFn>(gOrigUseProgram);
+              NestGuard nestGuard;
+              const auto orig = fn<UseProgramFn>(selectOrig(gEglUseProgram, gOrigUseProgram));
               if (!orig) return;
               orig(program);
+              if (gCalls[kCallUse].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glUseProgram call seen");
 
               const uint32_t gen = gProgGen.load(std::memory_order_relaxed);
               if (program == tCurrentId && gen == tCurrentGen) return;
@@ -713,7 +815,8 @@ jobs:
           }
 
           void deleteProgramDetour(GLuint program) {
-              const auto orig = fn<DeleteProgramFn>(gOrigDeleteProgram);
+              NestGuard nestGuard;
+              const auto orig = fn<DeleteProgramFn>(selectOrig(gEglDeleteProgram, gOrigDeleteProgram));
               if (orig) orig(program);
               std::lock_guard<std::mutex> lock(gMutex);
               forgetProgramLocked(program);
@@ -722,7 +825,8 @@ jobs:
 
           void programBinaryDetour(GLuint program, GLenum format, const void *binary, GLsizei length) {
               gStats.binaries.fetch_add(1, std::memory_order_relaxed);
-              const auto orig = fn<ProgramBinaryFn>(gOrigProgramBinary);
+              NestGuard nestGuard;
+              const auto orig = fn<ProgramBinaryFn>(selectOrig(gEglProgramBinary, gOrigProgramBinary));
               if (orig) orig(program, format, binary, length);
           }
 
@@ -737,7 +841,9 @@ jobs:
           }
 
           void drawElementsDetour(GLenum mode, GLsizei count, GLenum type, const void *indices) {
-              const auto orig = fn<DrawElementsFn>(gOrigDrawElements);
+              NestGuard nestGuard;
+              const auto orig = fn<DrawElementsFn>(selectOrig(gEglDrawElements, gOrigDrawElements));
+              if (gCalls[kCallDraw].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glDrawElements call seen");
               ProgRec *rec = tCurrent.get();
               if (!rec || !gDrawReady.load(std::memory_order_relaxed)) {
                   if (orig) orig(mode, count, type, indices);
@@ -784,6 +890,44 @@ jobs:
 
           } // namespace
 
+          // Picks a folder the user can reach with a file manager (Android/data/<package>/files/GrassierGrass) and starts the log.
+          void initDiagnostics(const std::filesystem::path &dataDir, const std::filesystem::path &modDir, const std::filesystem::path &configDir) {
+              {
+                  std::lock_guard<std::mutex> lock(gIoMutex);
+                  if (!gDumpDir.empty()) return;
+              }
+              std::string pkg = "org.levimc.launcher";
+              {
+                  std::ifstream cmd("/proc/self/cmdline", std::ios::binary);
+                  std::string name;
+                  std::getline(cmd, name, '\0');
+                  const size_t colon = name.find(':');
+                  if (colon != std::string::npos) name.erase(colon);
+                  if (name.find('.') != std::string::npos && name.find('/') == std::string::npos) pkg = name;
+              }
+              const std::filesystem::path candidates[] = {
+                  std::filesystem::path("/storage/emulated/0/Android/data") / pkg / "files" / "GrassierGrass",
+                  std::filesystem::path("/sdcard/Android/data") / pkg / "files" / "GrassierGrass",
+                  dataDir / "diagnostics",
+              };
+              for (const auto &dir : candidates) {
+                  std::error_code ec;
+                  std::filesystem::create_directories(dir, ec);
+                  std::ofstream probe(dir / "grassier-log.txt", std::ios::app | std::ios::binary);
+                  if (ec || !probe) continue;
+                  probe.close();
+                  {
+                      std::lock_guard<std::mutex> lock(gIoMutex);
+                      gDumpDir = dir;
+                  }
+                  diag("---- Grassier Grass log start ----");
+                  diag("process package: " + pkg);
+                  diag("log folder: " + dir.string());
+                  diag("mod dir: " + modDir.string() + " | data dir: " + dataDir.string() + " | config dir: " + configDir.string());
+                  return;
+              }
+          }
+
           // ---------------------------------------------------------------------------
           // GrassierGrassMod
           // ---------------------------------------------------------------------------
@@ -796,6 +940,8 @@ jobs:
 
           bool GrassierGrassMod::load() {
               gLog = &mSelf.getLogger();
+              initDiagnostics(mSelf.getDataDir(), mSelf.getModDir(), mSelf.getConfigDir());
+              diag("load() called, version " + std::string(mSelf.getVersion()));
               mSelf.getLogger().info("Grassier Grass {} loaded (armeabi-v7a)", mSelf.getVersion());
               return true;
           }
@@ -848,18 +994,12 @@ jobs:
 
               loadConfigFile();
 
-              std::error_code ec;
-              mDumpDir = mSelf.getDataDir() / "shader-dump";
-              std::filesystem::create_directories(mDumpDir, ec);
+              initDiagnostics(mSelf.getDataDir(), mSelf.getModDir(), mSelf.getConfigDir());
               {
                   std::lock_guard<std::mutex> lock(gIoMutex);
-                  gDumpDir = ec ? std::filesystem::path() : mDumpDir;
+                  mDumpDir = gDumpDir;
               }
-              if (ec) {
-                  mSelf.getLogger().warn("Could not create {}: {}", mDumpDir.string(), ec.message());
-              } else {
-                  mSelf.getLogger().info("Diagnostics folder: {}", mDumpDir.string());
-              }
+              diag("enable() called; settings: height=" + std::to_string(gSettings.height.load()) + " shells=" + std::to_string(gSettings.shells.load()));
 
               const bool registered = pl::modmenu::ModuleBuilder(std::string(kModuleId), "Grassier Grass")
                                           .modId(mSelf.getId())
@@ -869,10 +1009,12 @@ jobs:
                                           .registerModule();
               mModuleRegistered.store(registered, std::memory_order_release);
               if (!registered) mSelf.getLogger().error("Failed to register the Grassier Grass Mod Menu module");
+              diag(std::string("Mod Menu module registered: ") + (registered ? "yes" : "NO"));
 
               if (!mShaderHooksReady) {
                   mShaderHooksReady = installHooks();
               }
+              diag(std::string("enable() finished; GL hooks ready: ") + (mShaderHooksReady ? "yes" : "NO"));
               mSelf.getLogger().info("Grassier Grass enabled; GL hooks: {}", mShaderHooksReady ? "ready" : "NOT available");
               return true;
           }
@@ -930,13 +1072,21 @@ jobs:
               auto hookSymbol = [&](pl::memory::HookHandle &handle, void *lib, const char *symbol, void *detour, void **orig) {
                   void *target = dlsym(lib, symbol);
                   if (!target && lib == mGlesLibrary) target = dlsym(RTLD_DEFAULT, symbol);
+                  char buf[160];
                   if (!target) {
                       mSelf.getLogger().warn("symbol not found: {}", symbol);
+                      std::snprintf(buf, sizeof(buf), "symbol NOT found: %s", symbol);
+                      diag(buf);
                       return;
                   }
                   handle = pl::memory::HookHandle(target, detour, orig);
                   if (!handle.installed()) mSelf.getLogger().warn("hook failed: {}", symbol);
+                  std::snprintf(buf, sizeof(buf), "hook %s at %p: %s", symbol, target, handle.installed() ? "installed" : "FAILED");
+                  diag(buf);
               };
+
+              // Hook this one first: it lets us wrap GL functions the game fetches with eglGetProcAddress.
+              hookSymbol(mEglGetProcAddressHook, mEglLibrary, "eglGetProcAddress", reinterpret_cast<void *>(&eglGetProcAddressDetour), &gOrigEglGetProcAddress);
 
               hookSymbol(mSwapBuffersHook, mEglLibrary, "eglSwapBuffers", reinterpret_cast<void *>(&swapBuffersDetour), &gOrigSwapBuffers);
               hookSymbol(mCreateShaderHook, mGlesLibrary, "glCreateShader", reinterpret_cast<void *>(&createShaderDetour), &gOrigCreateShader);
@@ -953,11 +1103,17 @@ jobs:
               // so it is all-or-nothing. Without the hooks the game simply renders as normal.
               const bool callsOk = gCompileShader && gGetShaderiv && gGetShaderInfoLog && gGetProgramiv && gGetUniformLocation && gUniform4f && gGetUniformfv &&
                                    gDrawElementsInstanced;
-              const bool allHooks = mCreateShaderHook.installed() && mShaderSourceHook.installed() &&
-                                    mDeleteShaderHook.installed() && mAttachShaderHook.installed() && mLinkProgramHook.installed() &&
-                                    mUseProgramHook.installed() && mDeleteProgramHook.installed() && mDrawElementsHook.installed();
+              const bool exportHooks = mCreateShaderHook.installed() && mShaderSourceHook.installed() &&
+                                       mDeleteShaderHook.installed() && mAttachShaderHook.installed() && mLinkProgramHook.installed() &&
+                                       mUseProgramHook.installed() && mDeleteProgramHook.installed() && mDrawElementsHook.installed();
+              // Either route is enough: direct export hooks, or wrapping what eglGetProcAddress hands the game.
+              const bool allHooks = exportHooks || mEglGetProcAddressHook.installed();
+              diag(std::string("GL hook routes: exports=") + (exportHooks ? "all" : "partial/none") + " eglGetProcAddress=" +
+                   (mEglGetProcAddressHook.installed() ? "hooked" : "no") + " swap=" + (mSwapBuffersHook.installed() ? "hooked" : "NO"));
               if (!callsOk || !allHooks) {
                   mSelf.getLogger().error("Not every GL hook installed; grass is disabled to stay safe");
+                  diag("GL hooks NOT usable; grass disabled");
+                  mEglGetProcAddressHook.reset();
                   mCreateShaderHook.reset();
                   mShaderSourceHook.reset();
                   mDeleteShaderHook.reset();
@@ -976,6 +1132,7 @@ jobs:
           void GrassierGrassMod::removeHooks() {
               gDrawReady.store(false, std::memory_order_release);
               mSwapBuffersHook.reset();
+              mEglGetProcAddressHook.reset();
               mCreateShaderHook.reset();
               mShaderSourceHook.reset();
               mDeleteShaderHook.reset();
@@ -987,7 +1144,7 @@ jobs:
               mProgramBinaryHook.reset();
               mShaderHooksReady = false;
 
-              gOrigSwapBuffers = gOrigCreateShader = gOrigShaderSource = nullptr;
+              gOrigSwapBuffers = gOrigCreateShader = gOrigShaderSource = gOrigEglGetProcAddress = nullptr;
               gOrigDeleteShader = gOrigAttachShader = gOrigLinkProgram = gOrigUseProgram = nullptr;
               gOrigDeleteProgram = gOrigDrawElements = gOrigProgramBinary = nullptr;
           }
@@ -1000,7 +1157,23 @@ jobs:
               const auto now = Clock::now();
               const double seconds = std::chrono::duration<double>(now - start).count();
               gTime.store(static_cast<float>(std::fmod(seconds, 3600.0)), std::memory_order_relaxed);
-              gFrame.fetch_add(1, std::memory_order_relaxed);
+              const uint32_t frame = gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
+              {
+                  static thread_local Clock::time_point lastStats{};
+                  if (lastStats.time_since_epoch().count() == 0) lastStats = now;
+                  if (now - lastStats >= std::chrono::seconds(5)) {
+                      lastStats = now;
+                      char buf[400];
+                      std::snprintf(buf, sizeof(buf),
+                                    "stats: frames=%u eglLookups=%u glShaderSource=%u glLinkProgram=%u glUseProgram=%u glDrawElements=%u | "
+                                    "shaders=%u terrainVS=%u terrainFS=%u grassPrograms=%u fallbacks=%u binaries=%u | lastFrame: terrainDraws=%u grassDraws=%u",
+                                    frame, gCalls[kCallEglLookup].load(), gCalls[kCallShaderSource].load(), gCalls[kCallLink].load(),
+                                    gCalls[kCallUse].load(), gCalls[kCallDraw].load(), gStats.shadersAll.load(), gStats.vsOk.load(), gStats.fsOk.load(),
+                                    gStats.programsPatched.load(), gStats.compileFallback.load() + gStats.linkFallback.load(), gStats.binaries.load(),
+                                    gStats.lastTerrainDraws.load(), gStats.lastShellDraws.load());
+                      diag(buf);
+                  }
+              }
               gStats.lastTerrainDraws.store(gStats.terrainDraws.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
               gStats.lastShellDraws.store(gStats.shellDraws.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 
