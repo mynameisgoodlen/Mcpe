@@ -44,7 +44,7 @@ Rules:
 }}
 """
 
-resp = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
+resp = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
 raw_json = resp.text.strip().removeprefix("```json").removesuffix("```").strip()
 story = json.loads(raw_json)
 scenes = story["scenes"]
