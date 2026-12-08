@@ -51,17 +51,39 @@ scenes = story["scenes"]
 
 
 # 2. VOICEOVER HELPER (EDGE-TTS)
+def get_audio_duration(audio_path: str) -> float:
+    res = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_path], capture_output=True, text=True, check=True)
+    return float(res.stdout.strip())
+    
+def format_srt_time(seconds: float) -> str:
+    ms = int(round(max(seconds, 0.0) * 1000))
+    hrs = ms // 3_600_000
+    ms %= 3_600_000
+    mins = ms // 60_000
+    ms %= 60_000
+    secs = ms // 1_000
+    ms %= 1_000
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
 async def make_tts(text, mp3_path, srt_path):
-    communicate = edge_tts.Communicate(text, "en-US-AndrewNeural", rate="+5%")
+    try:
+        communicate = edge_tts.Communicate(text, "en-US-AndrewNeural", rate="+5%", boundary="WordBoundary")
+    except TypeError:
+        communicate = edge_tts.Communicate(text, "en-US-AndrewNeural", rate="+5%")
     submaker = edge_tts.SubMaker()
     with open(mp3_path, "wb") as f:
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 f.write(chunk["data"])
-            elif chunk["type"] == "WordBoundary":
+            elif chunk["type"] in ("WordBoundary", "SentenceBoundary"):
                 submaker.feed(chunk)
     with open(srt_path, "w", encoding="utf-8") as f:
-        f.write(submaker.get_srt())
+        srt_content = submaker.get_srt()
+        if not srt_content.strip():
+            end_time = format_srt_time(max(get_audio_duration(mp3_path), 1.0))
+            nl = chr(10)
+            srt_content = f"1{nl}00:00:00,000 --> {end_time}{nl}{text.strip()}{nl}"
+            f.write(srt_content)
 
 
 # 3. IMAGE-TO-VIDEO HELPER (HUGGING FACE SPACE WITH FFMPEG FALLBACK)
@@ -127,7 +149,7 @@ for idx, scene in enumerate(scenes):
     animate_image(img_path, scene["motion_prompt"], dur, vid_path)
 
     # D. Merge Video + Audio + Burned-in Bold Captions
-    style = "FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=65"
+    style = "FontName=DejaVu Sans,FontSize=18,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=65"
     subprocess.run([
         "ffmpeg", "-y", "-i", vid_path, "-i", mp3_path,
         "-vf", f"subtitles={srt_path}:force_style='{style}'",
