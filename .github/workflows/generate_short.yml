@@ -1,0 +1,39 @@
+name: 1-Click In This Town Generator
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: 'Story concept (leave blank for a random viral idea)'
+        required: false
+        default: ''
+
+jobs:
+  build-video:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install requests edge-tts gradio_client google-genai
+
+      - name: Generate Story, Clips, Voiceover & Render Video
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          STORY_TOPIC: ${{ github.event.inputs.topic }}
+        run: python generate.py
+
+      - name: Upload Finished Video
+        uses: actions/upload-artifact@v4
+        with:
+          name: in-this-town-short
+          path: output/final_short.mp4
