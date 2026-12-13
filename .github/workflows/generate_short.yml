@@ -22,14 +22,15 @@ jobs:
 
       - name: Install dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install requests edge-tts gradio_client google-genai
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core libegl1 libgl1-mesa-dri libglapi-mesa
+          pip install moderngl pillow numpy edge-tts google-genai
 
-      - name: Generate Story, Clips, Voiceover & Render Video
+      - name: Generate 3D Roblox Story, Voices & Render Video
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           STORY_TOPIC: ${{ github.event.inputs.topic }}
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          EGL_PLATFORM: "surfaceless"
         run: python generate.py
 
       - name: Upload Finished Video
