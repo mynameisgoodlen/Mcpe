@@ -4,6 +4,7 @@ import math
 import os
 import re
 import subprocess
+import time
 import wave
 from typing import List, Tuple
 
@@ -69,11 +70,25 @@ Rules:
   ]
 }}
 """
-    resp = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config={"response_mime_type": "application/json"},
-    )
+    resp = None
+    last_err = None
+    for model_name in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]:
+        for attempt in range(2):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
+                )
+                break
+            except Exception as e:
+                last_err = e
+                print(f"Model {model_name} failed (attempt {attempt + 1}): {e}")
+                time.sleep(5)
+        if resp is not None:
+            break
+    if resp is None:
+        raise last_err
     text = (resp.text or "").strip()
     match = re.search(r"\{.*\}", text, re.S)
     if not match:
