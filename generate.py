@@ -120,6 +120,7 @@ def animate_image(img_path, motion_prompt, duration, out_mp4):
 
 # 4. PROCESS EACH SCENE
 segment_files = []
+last_img_time = 0.0
 for idx, scene in enumerate(scenes):
     print(f"Building scene {idx+1}/{len(scenes)}...")
     img_path = f"output/scenes/img_{idx}.jpg"
@@ -131,19 +132,37 @@ for idx, scene in enumerate(scenes):
     # A. Generate 3D Image via Pollinations
     encoded = urllib.parse.quote(scene["image_prompt"])
     img_url = f"https://image.pollinations.ai/prompt/{encoded}?width=768&height=1344&model=flux&nologo=true&seed={100+idx}"
-    for attempt in range(1, 5):
+    if last_img_time > 0:
+        cooldown = 47 - (time.time() - last_img_time)
+        if cooldown > 0:
+            time.sleep(cooldown)
+    last_err = "unknown"
+    for attempt in range(1, 7):
         try:
-            r = requests.get(img_url, timeout=90)
-            if r.status_code == 200 and len(r.content) > 5000:
+            r = requests.get(img_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=90)
+            if r.status_code == 200 and len(r.content) > 5000 and (r.content[:2] == b"\xff\xd8" or r.content[:4] == b"\x89PNG"):
                 with open(img_path, "wb") as f:
                     f.write(r.content)
+                last_img_time = time.time()
                 break
+            last_err = f"HTTP {r.status_code}"
+            ra = r.headers.get("Retry-After")
+            if ra:
+                try:
+                    wait = int(float(ra)) + 2
+                except ValueError:
+                    wait = 47 if r.status_code in (402, 429) else 20
+            else:
+                wait = 47 if r.status_code in (402, 429) else 20
+            print(f"Scene {idx+1} attempt {attempt} got HTTP {r.status_code}, waiting {wait}s...")
+            time.sleep(wait)
         except Exception as e:
-            print(f"Image attempt {attempt} failed: {e}")
-        if attempt < 4:
-            time.sleep(3 * attempt)
+            last_err = str(e)
+            print(f"Scene {idx+1} attempt {attempt} failed: {e}, waiting 20s...")
+            time.sleep(20)
     else:
-        raise RuntimeError(f"Failed to download image for scene {idx+1} after 4 attempts")
+        raise RuntimeError(f"Failed to download image for scene {idx+1} after 6 attempts: {last_err}")
+
 
     # B. Generate Voiceover + Subtitles
     asyncio.run(make_tts(scene["voiceover"], mp3_path, srt_path))
