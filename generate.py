@@ -53,7 +53,7 @@ scenes = story["scenes"]
 # 2. VOICEOVER HELPER (EDGE-TTS)
 def get_audio_duration(audio_path: str) -> float:
     res = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_path], capture_output=True, text=True, check=True)
-    return float(res.stdout.strip())
+    return float(res.stdout.strip()) + 0.15
     
 def format_srt_time(seconds: float) -> str:
     ms = int(round(max(seconds, 0.0) * 1000))
@@ -83,7 +83,7 @@ async def make_tts(text, mp3_path, srt_path):
             end_time = format_srt_time(max(get_audio_duration(mp3_path), 1.0))
             nl = chr(10)
             srt_content = f"1{nl}00:00:00,000 --> {end_time}{nl}{text.strip()}{nl}"
-            f.write(srt_content)
+        f.write(srt_content)
 
 
 # 3. IMAGE-TO-VIDEO HELPER (HUGGING FACE SPACE WITH FFMPEG FALLBACK)
@@ -111,17 +111,11 @@ def animate_image(img_path, motion_prompt, duration, out_mp4):
     frames = int(duration * 30)
     subprocess.run([
         "ffmpeg", "-y", "-loop", "1", "-i", img_path,
-        "-vf", f"scale=1080:1920,zoompan=z='min(zoom+0.0015,1.15)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30",
+        "-vf", f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0015,1.15)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30",
         "-t", str(duration), "-c:v", "libx264", "-pix_fmt", "yuv420p", out_mp4
     ], check=True)
 
 
-def get_audio_duration(mp3_path):
-    res = subprocess.run([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", mp3_path
-    ], capture_output=True, text=True, check=True)
-    return float(res.stdout.strip()) + 0.15
 
 
 # 4. PROCESS EACH SCENE
@@ -137,9 +131,19 @@ for idx, scene in enumerate(scenes):
     # A. Generate 3D Image via Pollinations
     encoded = urllib.parse.quote(scene["image_prompt"])
     img_url = f"https://image.pollinations.ai/prompt/{encoded}?width=768&height=1344&model=flux&nologo=true&seed={100+idx}"
-    img_data = requests.get(img_url, timeout=60).content
-    with open(img_path, "wb") as f:
-        f.write(img_data)
+    for attempt in range(1, 5):
+        try:
+            r = requests.get(img_url, timeout=90)
+            if r.status_code == 200 and len(r.content) > 5000:
+                with open(img_path, "wb") as f:
+                    f.write(r.content)
+                break
+        except Exception as e:
+            print(f"Image attempt {attempt} failed: {e}")
+        if attempt < 4:
+            time.sleep(3 * attempt)
+    else:
+        raise RuntimeError(f"Failed to download image for scene {idx+1} after 4 attempts")
 
     # B. Generate Voiceover + Subtitles
     asyncio.run(make_tts(scene["voiceover"], mp3_path, srt_path))
@@ -153,7 +157,7 @@ for idx, scene in enumerate(scenes):
     subprocess.run([
         "ffmpeg", "-y", "-i", vid_path, "-i", mp3_path,
         "-vf", f"subtitles={srt_path}:force_style='{style}'",
-        "-c:v", "libx264", "-c:a", "aac", "-shortest", seg_path
+        "-c:v", "libx264","-pix_fmt", "yuv420p", "-r", "30",  "-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest", seg_path
     ], check=True)
     segment_files.append(seg_path)
     time.sleep(2)
